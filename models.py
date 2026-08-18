@@ -237,3 +237,16 @@ def directml_safe_masked_sample(logits, mask, generator=None):
     actions = torch.argmax(log_probs + gumbel, dim=-1)
     chosen = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
     return actions, chosen
+
+
+def directml_safe_weighted_bce(logits, targets, pos_weight=1.0):
+    """
+    pos_weight つき BCE。
+
+    F.binary_cross_entropy_with_logits は DirectML では aten::log_sigmoid_forward が
+    未対応で CPU にフォールバックし、学習速度を大きく落とす。
+    log(sigmoid) を明示的に組み立てて GPU 上に留める。
+    """
+    probs = torch.clamp(torch.sigmoid(logits), 1e-7, 1.0 - 1e-7)
+    loss = -(pos_weight * targets * torch.log(probs) + (1.0 - targets) * torch.log(1.0 - probs))
+    return loss.mean()

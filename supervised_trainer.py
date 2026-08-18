@@ -47,6 +47,7 @@ from models import (
     DirectMLSafeAdamW,
     SmartMahjongMultiTaskNet,
     directml_safe_bce_with_logits,
+    directml_safe_weighted_bce,
 )
 from state_codec import unpack_state
 
@@ -301,9 +302,26 @@ def plot_training_history(history, out_path="training_curve_sl_v3.png"):
 # 4. 訓練ループ
 # ==========================================
 def masked_cross_entropy(logits, legal_mask, target, label_smoothing=0.0):
-    """合法手だけを台とする交差エントロピー"""
+    """
+    合法手だけを台とする交差エントロピー。
+
+    【重要】F.cross_entropy(masked, target, label_smoothing=eps) をそのまま使ってはいけない。
+    スムージングは **全 54 クラス** に eps/54 の重みを配るが、非合法クラスの
+    log 確率は -1e9 なので損失が eps * 1e9 ≈ 2e7 に爆発する (実測 1.69e7)。
+    スムージングの台も合法手に限定する。
+    """
     masked = logits + (1.0 - legal_mask) * -1e9
-    return F.cross_entropy(masked, target, label_smoothing=label_smoothing), masked
+    log_probs = F.log_softmax(masked, dim=-1)
+    n_legal = legal_mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
+
+    # F.one_hot は DirectML の scatter 制約に引っかかるので比較で作る
+    classes = torch.arange(logits.size(-1), device=logits.device).unsqueeze(0)
+    target_dist = (target.unsqueeze(1) == classes).to(log_probs.dtype)
+    if label_smoothing > 0.0:
+        target_dist = (1.0 - label_smoothing) * target_dist + label_smoothing * legal_mask / n_legal
+
+    loss = -(target_dist * log_probs * legal_mask).sum(dim=-1).mean()
+    return loss, masked
 
 
 def train_supervised_multitask(
@@ -363,7 +381,8 @@ def train_supervised_multitask(
     )
 
     # t_waits の正例率は実測 0.76%。そのままでは全て 0 と予測するのが最適解になる。
-    waits_pos_weight = torch.tensor(20.0, device=device)
+    # t_waits の正例率は実測 0.76%。重み無しでは「全て 0」と答えるのが最適解になる。
+    waits_pos_weight = 20.0
     huber = nn.SmoothL1Loss(beta=0.5)
 
     best_val = float("inf")
@@ -388,9 +407,7 @@ def train_supervised_multitask(
         loss_value = huber(value.squeeze(-1), value_true)
         loss_tenpai = directml_safe_bce_with_logits(tenpai, tenpai_true)
         loss_danger = directml_safe_bce_with_logits(danger, danger_true)
-        loss_waits = F.binary_cross_entropy_with_logits(
-            waits, waits_true, pos_weight=waits_pos_weight
-        )
+        loss_waits = directml_safe_weighted_bce(waits, waits_true, waits_pos_weight)
         total = (
             lambda_policy * loss_policy
             + lambda_value * loss_value
