@@ -29,6 +29,7 @@ from reward import (
     RewardConfig,
     RewardDecomposition,
     hanchan_rank_bonus,
+    rank_of,
     ukeire_count,
 )
 
@@ -479,7 +480,11 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue):
 
         if done:
             my_score = env.scores[0]
-            rank = sum(1 for x in env.scores if x > my_score) + 1
+            # 【修正】同点の扱い。旧式 sum(x > my_score) + 1 は 4 家同点のとき
+            # 全員が 1 位になる。和了率が低い時期は流局同点が頻発するため、
+            # 平均順位が実際より大幅に良く出てしまい、フェーズ昇格の黄金指標が壊れる。
+            # 実際の麻雀と同じく起家に近い席を上位として同点を割る。
+            rank = rank_of(env.scores, seat=0) + 1
             ranks.append(rank)
             net_points.append(my_score - 25000)
 

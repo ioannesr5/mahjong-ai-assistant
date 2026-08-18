@@ -174,3 +174,19 @@ def test_no_unconditional_riichi_bonus():
     config = RewardConfig()
     assert "riichi" not in config.as_dict()
     assert A.RIICHI == 48 and A.MINKAN == 46
+
+
+def test_rank_never_reports_everyone_as_first():
+    """
+    回帰テスト: 評価ワーカの旧式 `sum(x > my_score) + 1` は 4 家同点のとき
+    全員 1 位になる。和了率が低い時期は流局同点が頻発するため、
+    平均順位が実際より大幅に良く出てフェーズ昇格の判定が壊れていた。
+    """
+    tied = [25000, 25000, 25000, 25000]
+    ranks = [rank_of(tied, seat=i) + 1 for i in range(4)]
+    assert sorted(ranks) == [1, 2, 3, 4]
+    assert sum(ranks) / 4 == 2.5
+
+    partial = [30000, 30000, 20000, 20000]
+    ranks = [rank_of(partial, seat=i) + 1 for i in range(4)]
+    assert sorted(ranks) == [1, 2, 3, 4]
