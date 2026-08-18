@@ -88,9 +88,9 @@ def probe(ckpt_path: str, max_steps: int = 6000):
 
     call_avail = sum(avail[k] for k in ("chi", "pon", "kan"))
     call_taken = sum(taken[k] for k in ("chi", "pon", "kan"))
+    agari_avail = avail["ron"] + avail["tsumo"]
     if call_avail:
         print(f"\n鳴き命中率 (目標 25~40%): {call_taken / call_avail:.1%}")
-    agari_avail = avail["ron"] + avail["tsumo"]
     if agari_avail:
         print(f"和了実行率 (目標 >95%): {(taken['ron'] + taken['tsumo']) / agari_avail:.1%}")
     else:
@@ -98,10 +98,31 @@ def probe(ckpt_path: str, max_steps: int = 6000):
     for m in missed_agari:
         print(f"  見逃し: {m[0]} logit={m[2]:.3f} → 選択 action={m[1]} logit={m[3]:.3f}")
 
+    return {
+        "checkpoint": ckpt_path,
+        "p0_steps": p0_steps,
+        "available": {k: avail[k] for k in GROUPS},
+        "taken": {k: taken[k] for k in GROUPS},
+        "call_rate": (call_taken / call_avail) if call_avail else None,
+        "agari_rate": ((taken["ron"] + taken["tsumo"]) / agari_avail) if agari_avail else None,
+        "riichi_opportunities": avail["riichi"],
+    }
+
 
 if __name__ == "__main__":
-    path = sys.argv[1] if len(sys.argv) > 1 else "smart_mahjong_ppo_TRUE_BEST_phase2.pth"
-    steps = int(sys.argv[2]) if len(sys.argv) > 2 else 6000
+    import argparse
+    import json
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("checkpoint", nargs="?", default="sl_baseline_frozen.pth")
+    ap.add_argument("steps", nargs="?", type=int, default=6000)
+    ap.add_argument("--json", dest="json_out", default=None, help="結果を JSON で保存する")
+    args = ap.parse_args()
+
     np.random.seed(0)
     torch.manual_seed(0)
-    probe(path, steps)
+    result = probe(args.checkpoint, args.steps)
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, ensure_ascii=False, indent=2)
+        print(f"\n[保存] {args.json_out}")
