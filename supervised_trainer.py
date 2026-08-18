@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import h5py
 import matplotlib.pyplot as plt
@@ -511,6 +512,13 @@ def train_supervised_multitask(
         return running / max(1, batches), metrics.summary()
 
     model.train()
+    # スループットは it/s ではなく **サンプル/秒** で見ること。
+    # it/s はバッチサイズが変わると比較できない
+    # (batch 256 で 3.23 it/s = 827 サンプル/秒 < batch 512 で 1.81 it/s = 927 サンプル/秒)。
+    throughput_start = time.time()
+    throughput_samples = 0
+    samples_per_sec = 0.0
+
     for epoch in range(start_epoch, epochs):
         if stop:
             break
@@ -527,8 +535,20 @@ def train_supervised_multitask(
                 optimizer.zero_grad()
             running += float(total)
             running_n += 1
+            throughput_samples += len(batch["target_action"])
             if step % 50 == 0:
-                pbar.set_postfix({k: f"{v:.3f}" for k, v in parts.items()})
+                elapsed = time.time() - throughput_start
+                if elapsed > 0:
+                    samples_per_sec = throughput_samples / elapsed
+                remaining = (total_steps - step) * batch_size / max(samples_per_sec, 1e-6)
+                pbar.set_postfix({
+                    "samples/s": f"{samples_per_sec:.0f}",
+                    "残り": f"{remaining / 3600:.1f}h",
+                    **{k: f"{v:.3f}" for k, v in parts.items()},
+                })
+                # 計測は直近の区間だけを見るため定期的にリセットする
+                if elapsed > 120:
+                    throughput_start, throughput_samples = time.time(), 0
 
             if step % val_interval == 0:
                 train_loss = running / max(1, running_n)
@@ -542,7 +562,8 @@ def train_supervised_multitask(
 
                 progress = step / max(1, total_steps)
                 print(
-                    f"[{step:>8,}/{total_steps:,} {progress:5.1%}] "
+                    f"[{step:>8,}/{total_steps:,} {progress:5.1%} "
+                    f"{samples_per_sec:.0f} samples/s] "
                     f"train={train_loss:.4f} val={val_loss:.4f} | "
                     f"打牌={summary['acc_discard']:.3f} 応答={summary['acc_response']:.3f} "
                     f"立直={summary['acc_riichi']:.3f} | top3={summary['top3']:.3f} | "
