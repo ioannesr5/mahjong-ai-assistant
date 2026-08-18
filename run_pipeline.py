@@ -122,14 +122,21 @@ def stage_grp(args) -> None:
 
 
 def stage_sl(args) -> None:
-    run([
+    command = [
         PYTHON, "supervised_trainer.py",
         "--data", args.data,
-        "--epochs", str(args.epochs),
         "--batch-size", str(args.batch_size),
         "--num-workers", str(args.sl_workers),
         "--accumulation-steps", str(args.accumulation_steps),
-    ])
+        "--val-interval", str(args.val_interval),
+        "--val-samples", str(args.val_samples),
+    ]
+    # エポック数は既定ではサンプル予算から自動計算させる
+    if args.epochs is not None:
+        command += ["--epochs", str(args.epochs)]
+    else:
+        command += ["--max-samples", str(args.max_samples)]
+    run(command)
 
 
 def stage_agreement(args) -> None:
@@ -516,7 +523,12 @@ def main() -> int:
     ap.add_argument("--sl-workers", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--accumulation-steps", type=int, default=2)
-    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--epochs", type=int, default=None,
+                    help="エポック数を固定する (既定はサンプル予算から自動計算)")
+    ap.add_argument("--max-samples", type=int, default=250_000_000,
+                    help="SL で見る総サンプル数の予算")
+    ap.add_argument("--val-interval", type=int, default=4000)
+    ap.add_argument("--val-samples", type=int, default=60000)
     ap.add_argument("--probe-steps", type=int, default=6000)
     args = ap.parse_args()
 

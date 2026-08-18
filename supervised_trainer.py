@@ -153,10 +153,12 @@ class SuitPermutationAugmenter:
 class MahjongSupervisedDataset(Dataset):
     """data_builder v3 形式 (state_bin / state_ctx / state_dec) を読む"""
 
-    def __init__(self, h5_path: str, is_train: bool = False, seed: int = 0):
+    def __init__(self, h5_path: str, is_train: bool = False, seed: int = 0,
+                 chunk_cache_bytes: int = 256 * 1024 * 1024):
         self.h5_path = h5_path
         self.is_train = is_train
         self.seed = seed
+        self.chunk_cache_bytes = chunk_cache_bytes
         self.file = None
         self.augmenter = None
         with h5py.File(h5_path, "r") as f:
@@ -174,7 +176,12 @@ class MahjongSupervisedDataset(Dataset):
 
     def _ensure_open(self):
         if self.file is None:
-            self.file = h5py.File(self.h5_path, "r")
+            # 【重要】チャンクキャッシュの既定は 1 MB だが、このデータセットの
+            # 1 チャンクは約 1.8 MB あるため、既定のままだとサンプルを 1 つ読むたびに
+            # チャンク全体を読み直して展開することになる (読み出し増幅)。
+            self.file = h5py.File(
+                self.h5_path, "r", rdcc_nbytes=self.chunk_cache_bytes, rdcc_nslots=100003
+            )
             worker = torch.utils.data.get_worker_info()
             wid = worker.id if worker else 0
             self.augmenter = SuitPermutationAugmenter(np.random.default_rng(self.seed + wid))
@@ -334,6 +341,8 @@ def train_supervised_multitask(
     lr=1e-4,
     patience=4,
     num_workers=6,
+    val_interval=4000,
+    val_samples=60000,
     lambda_policy=1.0,
     lambda_value=0.5,
     lambda_tenpai=0.3,
@@ -373,14 +382,16 @@ def train_supervised_multitask(
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, dropout_p=0.30).to(device)
     optimizer = DirectMLSafeAdamW(model.parameters(), lr=lr, weight_decay=1e-2)
 
-    warmup_epochs = min(2, max(1, epochs // 10))
+    # スケジューラは「検証サイクル」ごとに進める (エポックではなく)
+    cycles = max(2, (len(train_loader) * epochs) // max(1, val_interval))
+    warmup_cycles = max(1, cycles // 20)
     scheduler = SequentialLR(
         optimizer,
         schedulers=[
-            LinearLR(optimizer, start_factor=0.01, total_iters=warmup_epochs),
-            CosineAnnealingLR(optimizer, T_max=max(1, epochs - warmup_epochs), eta_min=1e-6),
+            LinearLR(optimizer, start_factor=0.01, total_iters=warmup_cycles),
+            CosineAnnealingLR(optimizer, T_max=max(1, cycles - warmup_cycles), eta_min=1e-6),
         ],
-        milestones=[warmup_epochs],
+        milestones=[warmup_cycles],
     )
 
     # t_waits の正例率は実測 0.76%。そのままでは全て 0 と予測するのが最適解になる。
@@ -433,67 +444,107 @@ def train_supervised_multitask(
         outputs = (masked_logits, target, value.squeeze(-1), value_true, tenpai, tenpai_true, waits, waits_true)
         return total, parts, outputs
 
-    for epoch in range(epochs):
+    # ------------------------------------------------------------------
+    # ステップ基準の学習ループ
+    #
+    # 【なぜエポック単位ではダメか】
+    # 牌譜 18 万局のデータセットは 1 億サンプルある。実測スループット 927 サンプル/秒
+    # では 1 エポックに 32 時間かかるため、エポック単位で検証・保存していると
+    #   * 「最良モデル」が 32 時間に 1 回しか保存されない (途中で落ちたら全部消える)
+    #   * 早期終了の判断が数日単位でしか効かない
+    #   * 検証セット 588 万件を全部流すと、それだけで 1 時間以上かかる
+    # という状態になる。検証は一定ステップごとに、検証セットの一部で行う。
+    # ------------------------------------------------------------------
+    steps_per_epoch = len(train_loader)
+    total_steps = steps_per_epoch * epochs
+    print(f"1 エポック = {steps_per_epoch:,} ステップ  総ステップ = {total_steps:,}")
+    print(f"検証間隔 = {val_interval:,} ステップ  検証サンプル = {val_samples:,} 件")
+
+    step = 0
+    stop = False
+    optimizer.zero_grad()
+
+    def validate() -> tuple[float, dict]:
+        model.eval()
+        metrics = MetricAccumulator()
+        running, batches = 0.0, 0
+        seen = 0
+        with torch.no_grad():
+            for batch in val_loader:
+                total, _, out = compute_losses(batch)
+                running += float(total)
+                batches += 1
+                logits_m, target_v, value_v, value_t, tenpai_v, tenpai_t, waits_v, waits_t = out
+                metrics.update(
+                    logits_m.float().cpu(), target_v.cpu(), batch["decision_type"],
+                    value_v.float().cpu(), value_t.float().cpu(),
+                    tenpai_v.float().cpu(), tenpai_t.float().cpu(),
+                    waits_v.float().cpu(), waits_t.float().cpu(),
+                )
+                seen += len(batch["target_action"])
+                if seen >= val_samples:
+                    break
         model.train()
-        running = 0.0
-        optimizer.zero_grad()
-        pbar = tqdm(train_loader, desc=f"Epoch [{epoch + 1}/{epochs}] Train", leave=False)
-        for i, batch in enumerate(pbar):
+        return running / max(1, batches), metrics.summary()
+
+    model.train()
+    for epoch in range(epochs):
+        if stop:
+            break
+        pbar = tqdm(train_loader, desc=f"Epoch [{epoch + 1}/{epochs}]", leave=False)
+        running, running_n = 0.0, 0
+
+        for batch in pbar:
             total, parts, _ = compute_losses(batch)
             (total / accumulation_steps).backward()
-            if (i + 1) % accumulation_steps == 0 or (i + 1) == len(train_loader):
+            step += 1
+            if step % accumulation_steps == 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
                 optimizer.zero_grad()
             running += float(total)
-            if i % 50 == 0:
+            running_n += 1
+            if step % 50 == 0:
                 pbar.set_postfix({k: f"{v:.3f}" for k, v in parts.items()})
-        train_loss = running / max(1, len(train_loader))
 
-        model.eval()
-        metrics = MetricAccumulator()
-        val_running = 0.0
-        with torch.no_grad():
-            for batch in tqdm(val_loader, desc=f"Epoch [{epoch + 1}/{epochs}] Val", leave=False):
-                total, _, out = compute_losses(batch)
-                val_running += float(total)
-                masked_logits, target, value, value_true, tenpai, tenpai_true, waits, waits_true = out
-                metrics.update(
-                    masked_logits.float().cpu(), target.cpu(), batch["decision_type"],
-                    value.float().cpu(), value_true.float().cpu(),
-                    tenpai.float().cpu(), tenpai_true.float().cpu(),
-                    waits.float().cpu(), waits_true.float().cpu(),
+            if step % val_interval == 0:
+                train_loss = running / max(1, running_n)
+                running, running_n = 0.0, 0
+                val_loss, summary = validate()
+                scheduler.step()
+
+                history["train_loss"].append(train_loss)
+                history["val_loss"].append(val_loss)
+                history["val_metrics"].append(summary)
+
+                progress = step / max(1, total_steps)
+                print(
+                    f"[{step:>8,}/{total_steps:,} {progress:5.1%}] "
+                    f"train={train_loss:.4f} val={val_loss:.4f} | "
+                    f"打牌={summary['acc_discard']:.3f} 応答={summary['acc_response']:.3f} "
+                    f"立直={summary['acc_riichi']:.3f} | top3={summary['top3']:.3f} | "
+                    f"value MAE={summary['value_mae']:.3f} waits F1={summary['waits_f1']:.3f} | "
+                    f"LR={scheduler.get_last_lr()[0]:.2e}"
                 )
-        val_loss = val_running / max(1, len(val_loader))
-        summary = metrics.summary()
-        scheduler.step()
 
-        history["train_loss"].append(train_loss)
-        history["val_loss"].append(val_loss)
-        history["val_metrics"].append(summary)
-
-        print(
-            f"Epoch [{epoch + 1}/{epochs}] train={train_loss:.4f} val={val_loss:.4f} | "
-            f"top1={summary['top1']:.3f} top3={summary['top3']:.3f} | "
-            f"打牌={summary['acc_discard']:.3f} 応答={summary['acc_response']:.3f} "
-            f"立直={summary['acc_riichi']:.3f} | value MAE={summary['value_mae']:.3f} | "
-            f"聴牌acc={summary['tenpai_acc']:.3f} waits F1={summary['waits_f1']:.3f} | "
-            f"LR={scheduler.get_last_lr()[0]:.2e}"
-        )
-
-        if val_loss < best_val:
-            best_val = val_loss
-            stall = 0
-            torch.save(model.state_dict(), "smart_mahjong_base_policy_v3.pth")
-            with open("sl_metrics_v3.json", "w", encoding="utf-8") as fh:
-                json.dump({"epoch": epoch + 1, "val_loss": val_loss, **summary}, fh, indent=2)
-            print(" -> [Update] ベースポリシー保存: smart_mahjong_base_policy_v3.pth")
-        else:
-            stall += 1
-            print(f" -> [Info] Val Loss が改善されません ({stall}/{patience})")
-            if stall >= patience:
-                print(f"*** Early Stopping: {epoch + 1} エポックで終了 ***")
-                break
+                if val_loss < best_val:
+                    best_val = val_loss
+                    stall = 0
+                    torch.save(model.state_dict(), "smart_mahjong_base_policy_v3.pth")
+                    with open("sl_metrics_v3.json", "w", encoding="utf-8") as fh:
+                        json.dump(
+                            {"step": step, "epoch": epoch + 1, "val_loss": val_loss, **summary},
+                            fh, indent=2,
+                        )
+                    print("   -> [Update] ベースポリシーを保存しました")
+                else:
+                    stall += 1
+                    print(f"   -> 改善なし ({stall}/{patience})")
+                    if stall >= patience:
+                        print(f"*** 早期終了: {step:,} ステップで打ち切り ***")
+                        stop = True
+                        break
+        pbar.close()
 
     plot_training_history(history)
 
@@ -520,7 +571,12 @@ def train_supervised_multitask(
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data_v3")
-    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--epochs", type=int, default=None,
+                    help="エポック数。未指定なら --max-samples から自動計算する")
+    ap.add_argument("--max-samples", type=int, default=250_000_000,
+                    help="学習で見る総サンプル数の予算 (既定 2.5 億)")
+    ap.add_argument("--val-interval", type=int, default=4000, help="検証を行うステップ間隔")
+    ap.add_argument("--val-samples", type=int, default=60000, help="1 回の検証で使うサンプル数")
     ap.add_argument("--batch-size", type=int, default=256)
     ap.add_argument("--accumulation-steps", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -537,6 +593,21 @@ if __name__ == "__main__":
             f"データセットが見つかりません: {args.data}\n"
             "先に `python data_builder.py --out data_v3` を実行してください。"
         )
+    # エポック数が未指定なら、総サンプル予算から逆算する。
+    # 【重要】牌譜 18 万局のデータセットは 1 億サンプルあるので、
+    # 「20 エポック」だと 21 億サンプル = 実測スループットで 26 日かかる。
+    # 39M パラメータのモデルに対して 2.5 億サンプル程度が現実的な予算。
+    if args.epochs is None:
+        import h5py
+
+        with h5py.File(os.path.join(args.data, "train_dataset.h5"), "r") as _f:
+            n_train = _f["target_action"].shape[0]
+        args.epochs = max(1, round(args.max_samples / max(1, n_train)))
+        print(
+            f"train {n_train:,} サンプル / 予算 {args.max_samples:,} "
+            f"-> エポック数を {args.epochs} に自動設定"
+        )
+
     train_supervised_multitask(
         data_dir=args.data,
         epochs=args.epochs,
@@ -546,4 +617,6 @@ if __name__ == "__main__":
         patience=args.patience,
         num_workers=args.num_workers,
         final_value_weight=args.final_value_weight,
+        val_interval=args.val_interval,
+        val_samples=args.val_samples,
     )
