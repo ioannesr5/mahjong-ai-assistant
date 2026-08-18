@@ -51,6 +51,8 @@ from models import (
 )
 from state_codec import unpack_state
 
+SL_RESUME_PATH = "sl_train_state.pth"
+
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
@@ -461,8 +463,29 @@ def train_supervised_multitask(
     print(f"検証間隔 = {val_interval:,} ステップ  検証サンプル = {val_samples:,} 件")
 
     step = 0
+    start_epoch = 0
     stop = False
     optimizer.zero_grad()
+
+    # --- 中断からの再開 -------------------------------------------------
+    # 数日かかる学習なので、落ちたときに最初からやり直しにならないようにする。
+    if os.path.exists(SL_RESUME_PATH):
+        try:
+            state = torch.load(SL_RESUME_PATH, map_location="cpu", weights_only=False)
+            model.load_state_dict(state["model"])
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            step = int(state["step"])
+            start_epoch = int(state.get("epoch", 0))
+            best_val = float(state.get("best_val", float("inf")))
+            stall = int(state.get("stall", 0))
+            print(
+                f" -> [Resume] {SL_RESUME_PATH} から再開します "
+                f"(step={step:,}, best_val={best_val:.4f})"
+            )
+        except Exception as exc:
+            print(f" -> [Warn] 再開に失敗しました ({type(exc).__name__})。最初から学習します")
+            step, start_epoch = 0, 0
 
     def validate() -> tuple[float, dict]:
         model.eval()
@@ -488,7 +511,7 @@ def train_supervised_multitask(
         return running / max(1, batches), metrics.summary()
 
     model.train()
-    for epoch in range(epochs):
+    for epoch in range(start_epoch, epochs):
         if stop:
             break
         pbar = tqdm(train_loader, desc=f"Epoch [{epoch + 1}/{epochs}]", leave=False)
@@ -530,26 +553,46 @@ def train_supervised_multitask(
                 if val_loss < best_val:
                     best_val = val_loss
                     stall = 0
-                    torch.save(model.state_dict(), "smart_mahjong_base_policy_v3.pth")
+                    weights = model.state_dict()
+                    torch.save(weights, "smart_mahjong_base_policy_v3.pth")
+                    # 【重要】凍結ベースラインも毎回書く。
+                    # 学習終了時にだけ書いていると、数日かかる学習を途中で止めた場合に
+                    # このファイルが存在せず、後段のパイプラインが進めなくなる。
+                    torch.save(weights, "sl_baseline_frozen.pth")
                     with open("sl_metrics_v3.json", "w", encoding="utf-8") as fh:
                         json.dump(
                             {"step": step, "epoch": epoch + 1, "val_loss": val_loss, **summary},
                             fh, indent=2,
                         )
-                    print("   -> [Update] ベースポリシーを保存しました")
+                    print("   -> [Update] ベースポリシー + 凍結ベースラインを保存しました")
                 else:
                     stall += 1
                     print(f"   -> 改善なし ({stall}/{patience})")
-                    if stall >= patience:
-                        print(f"*** 早期終了: {step:,} ステップで打ち切り ***")
-                        stop = True
-                        break
+
+                # 再開用の学習状態 (最良かどうかに関わらず毎回上書きする)
+                torch.save(
+                    {
+                        "step": step,
+                        "epoch": epoch,
+                        "best_val": best_val,
+                        "stall": stall,
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict(),
+                    },
+                    SL_RESUME_PATH,
+                )
+
+                if stall >= patience:
+                    print(f"*** 早期終了: {step:,} ステップで打ち切り ***")
+                    stop = True
+                    break
         pbar.close()
 
     plot_training_history(history)
 
-    # 【追加】以後の全実験の恒久的な比較基準となる凍結ベースライン。
-    # これを上書きしてはならない (rolling baseline とは別物)。
+    # 凍結ベースラインは検証のたびに書いているが、最後にもう一度そろえておく。
+    # (以後の全実験の恒久的な比較基準。RL の rolling baseline とは別物)
     if os.path.exists("smart_mahjong_base_policy_v3.pth"):
         frozen = torch.load("smart_mahjong_base_policy_v3.pth", map_location="cpu", weights_only=False)
         torch.save(frozen, "sl_baseline_frozen.pth")

@@ -50,6 +50,7 @@ SL_FROZEN = "sl_baseline_frozen.pth"
 SL_METRICS = "sl_metrics_v3.json"
 AGREEMENT_JSON = "agreement_report.json"
 PROBE_JSON = "probe_report.json"
+SL_RESUME = "sl_train_state.pth"
 
 EXPECTED_SCHEMA = 4
 SPLITS = ("train", "val", "test")
@@ -431,6 +432,7 @@ STAGE_SPECS = {
         "label": "教師あり学習", "run": stage_sl, "gate": gate_sl,
         "check": check_sl, "deps": ["data"],
         "artifacts": lambda a: [SL_MODEL, SL_FROZEN, SL_METRICS],
+        # 注: sl_train_state.pth (再開用) は --force のときに消す
     },
     "agreement": {
         "label": "一致率ベンチマーク", "run": stage_agreement, "gate": gate_agreement,
@@ -574,6 +576,11 @@ def main() -> int:
 
         status = stage_status(name, args)
         skip = status["done"] and not status["stale"] and not args.force and name != "ppo"
+        if name == "sl" and (args.force or status["stale"]) and os.path.exists(SL_RESUME):
+            # やり直しを指示されたのに再開ファイルが残っていると、
+            # 途中から再開してしまい「やり直し」にならない
+            os.remove(SL_RESUME)
+            log(f"{SL_RESUME} を削除しました (最初から学習し直します)")
         if skip:
             log("完了済みのためスキップします  (--force で作り直せます)")
         else:
