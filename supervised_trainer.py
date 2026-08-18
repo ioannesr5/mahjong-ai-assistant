@@ -162,7 +162,7 @@ class MahjongSupervisedDataset(Dataset):
         with h5py.File(h5_path, "r") as f:
             self.length = f["target_action"].shape[0]
             self.attrs = dict(f.attrs)
-        expected = 3
+        expected = 4
         if int(self.attrs.get("schema_version", -1)) != expected:
             raise ValueError(
                 f"{h5_path} の schema_version={self.attrs.get('schema_version')} は "
@@ -191,6 +191,7 @@ class MahjongSupervisedDataset(Dataset):
         legal_mask = torch.from_numpy(f["legal_mask"][idx].astype(np.float32))
         decision_type = int(f["decision_type"][idx])
         score = torch.tensor(float(f["target_score"][idx]), dtype=torch.float32)
+        score_final = torch.tensor(float(f["target_score_final"][idx]), dtype=torch.float32)
         tenpai = torch.from_numpy(f["target_tenpai"][idx].astype(np.float32))
         danger = torch.from_numpy(f["target_danger"][idx].astype(np.float32))
         waits = torch.from_numpy(f["target_waits"][idx].astype(np.float32))
@@ -208,6 +209,7 @@ class MahjongSupervisedDataset(Dataset):
             "legal_mask": legal_mask,
             "decision_type": torch.tensor(decision_type, dtype=torch.long),
             "target_value": score,
+            "target_value_final": score_final,
             "target_tenpai": tenpai,
             "target_danger": danger,
             "target_waits": waits,
@@ -338,6 +340,7 @@ def train_supervised_multitask(
     lambda_danger=0.3,
     lambda_waits=1.0,
     label_smoothing=0.02,
+    final_value_weight=0.5,
     seed=20260818,
 ):
     torch.manual_seed(seed)
@@ -395,7 +398,12 @@ def train_supervised_multitask(
         seq_hist = batch["seq_hist"].to(device)
         target = batch["target_action"].to(device)
         legal = batch["legal_mask"].to(device)
-        value_true = batch["target_value"].to(device)
+        # 【重要】価値目標。局収支 (稠密だが局所的) と終局順位点 (本来の目的関数) の混合。
+        # 局収支だけだとオーラスの着順打法が原理的に学習できない。
+        value_true = (
+            (1.0 - final_value_weight) * batch["target_value"].to(device)
+            + final_value_weight * batch["target_value_final"].to(device)
+        )
         tenpai_true = batch["target_tenpai"].to(device)
         danger_true = batch["target_danger"].to(device)
         waits_true = batch["target_waits"].to(device)
@@ -518,6 +526,10 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--patience", type=int, default=4)
     ap.add_argument("--num-workers", type=int, default=6)
+    ap.add_argument(
+        "--final-value-weight", type=float, default=0.5,
+        help="価値目標に占める終局順位点の重み (0=局収支のみ, 1=順位点のみ)",
+    )
     args = ap.parse_args()
 
     if not os.path.exists(os.path.join(args.data, "train_dataset.h5")):
@@ -533,4 +545,5 @@ if __name__ == "__main__":
         lr=args.lr,
         patience=args.patience,
         num_workers=args.num_workers,
+        final_value_weight=args.final_value_weight,
     )

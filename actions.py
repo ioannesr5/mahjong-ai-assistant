@@ -6,7 +6,7 @@
 
 参照:
   - pymahjong/env_pymahjong.py の ACTION INDICES 定義
-  - pymahjong/observation_action_explanation.pdf Table 5 (v1.0 の 47 次元定義)
+  - pymahjong/observation_action_explanation.pdf
 """
 
 from pymahjong import MahjongEnv as _Env
@@ -54,8 +54,8 @@ CALL_ACTIONS = CHI_ACTIONS + PON_ACTIONS + KAN_ACTIONS  # 37..47 鳴き全般
 AGARI_ACTIONS = (RON, TSUMO)
 PASS_ACTIONS = (PASS_RIICHI, PASS_RESPONSE)
 
-# SL データセットが従来カバーしていなかった＝重みが死んでいる領域。
-# repair_policy_head() と KL ペナルティのマスクで使用する。
+# 宣言系アクション。旧 SL データセットにこれらのサンプルが 1 件も無かったため
+# 出力行が未学習のまま死んでいた。KL 錨定のマスクと死行診断で参照する。
 DECLARATION_ACTIONS = (RIICHI, RON, TSUMO, KYUSHUKYUHAI, PASS_RIICHI, PASS_RESPONSE)  # 48..53
 
 ACTION_NAMES = {
@@ -80,45 +80,6 @@ ACTION_NAMES = {
     51: "KYUSHUKYUHAI",
     52: "PASS_RIICHI",
     53: "PASS_RESPONSE",
-}
-
-
-# ==========================================================================
-# 旧 47 次元アクション空間 (pymahjong v1.0 / base_policy_v2.pth が学習したもの)
-# チェックポイント移行 (adapt_policy_state_dict) 専用。新規コードでは使わないこと。
-# ==========================================================================
-class Legacy47:
-    """observation_action_explanation.pdf Table 5 の定義"""
-
-    N_ACTIONS = 47
-    DISCARD_START, DISCARD_END = 0, 34
-    CHI_SMALL, CHI_MIDDLE, CHI_LARGE = 34, 35, 36
-    PON = 37
-    ANKAN, KAN, KAKAN = 38, 39, 40
-    RIICHI = 41
-    RON = 42
-    TSUMO = 43
-    KYUSHUKYUHAI = 44
-    PASS_RESPONSE = 45
-    PASS_RIICHI = 46
-
-
-# 旧 47 -> 新 54 の写像。値が None の場合は「対応する旧アクションが存在しない」。
-LEGACY47_TO_54 = {
-    **{i: i for i in range(34)},
-    Legacy47.CHI_SMALL: CHI_LEFT,
-    Legacy47.CHI_MIDDLE: CHI_MIDDLE,
-    Legacy47.CHI_LARGE: CHI_RIGHT,
-    Legacy47.PON: PON,
-    Legacy47.ANKAN: ANKAN,
-    Legacy47.KAN: MINKAN,
-    Legacy47.KAKAN: KAKAN,
-    Legacy47.RIICHI: RIICHI,
-    Legacy47.RON: RON,
-    Legacy47.TSUMO: TSUMO,
-    Legacy47.KYUSHUKYUHAI: KYUSHUKYUHAI,
-    Legacy47.PASS_RESPONSE: PASS_RESPONSE,
-    Legacy47.PASS_RIICHI: PASS_RIICHI,
 }
 
 

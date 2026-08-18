@@ -42,6 +42,10 @@ from feature_extractor import (
 RIICHI_STICK = 1000
 WALL_TILES = 70  # 王牌を除いたツモ可能枚数
 
+# 終局順位点 (ウマ)。reward.RewardConfig.rank_bonus と同じ尺度に揃えてあるので、
+# SL の価値ヘッドと RL のリターンが直接比較できる。
+FINAL_PLACEMENT_POINTS = (1.2, 0.3, -0.1, -1.8)
+
 
 class ReplayFormatError(ValueError):
     """牌譜がこちらの想定する MJAI 形式に合致しない場合に送出する"""
@@ -195,8 +199,8 @@ class Sample:
     waits: np.ndarray  # 102 = 3家 × 34
     tenpai: np.ndarray  # 3 = 他家3人の聴牌フラグ
     danger: np.ndarray  # 102 = 3家 × 34 の放銃確率
-    score_hand: float = 0.0  # この局の自分の点数変動 / 10000
-    score_final: float = 0.0  # 半荘終了時の自分の順位点 (未使用なら 0)
+    score_hand: float = 0.0  # この局の自分の点数変動 / 10000 (稠密だが局所的)
+    score_final: float = 0.0  # 半荘終了時の順位点 (ウマ)。これが本来の目的関数
 
 
 @dataclass
@@ -250,6 +254,7 @@ class MjaiReplayParser:
             p.score = scores[i]
         self.kyoku_samples: list[Sample] = []
         self.pending_riichi: int | None = None
+        self._placement_by_seat = [0.0] * 4
 
     def _game_state(
         self,
@@ -637,7 +642,29 @@ class MjaiReplayParser:
             elif etype == "ryukyoku":
                 samples.extend(self._settle(event.get("deltas", [0, 0, 0, 0])))
 
+        self._assign_final_placement(samples)
         return samples
+
+    def _assign_final_placement(self, samples: list[Sample]) -> None:
+        """
+        半荘終了時の順位点 (ウマ) を、その対局の全サンプルに書き戻す。
+
+        局収支 (score_hand) は稠密で学習しやすいが、麻雀の目的関数ではない。
+        「2000 点差の 3 着目でオーラス、直撃なら 2 着」のような局面は
+        局収支で見ると小さいが順位点で見ると巨大であり、
+        局収支だけを価値目標にすると押し引き・着順打法が原理的に学習できない。
+        """
+        if not samples:
+            return
+        final_scores = [p.score for p in self.players]
+        for seat in range(4):
+            rank = sum(
+                1 for i, score in enumerate(final_scores)
+                if score > final_scores[seat] or (score == final_scores[seat] and i < seat)
+            )
+            self._placement_by_seat[seat] = FINAL_PLACEMENT_POINTS[min(rank, 3)]
+        for sample in samples:
+            sample.score_final = self._placement_by_seat[sample.actor]
 
     def _settle(self, deltas: list[int]) -> list[Sample]:
         """局終了: 実際の点数変動をサンプルに書き込んで確定させる"""

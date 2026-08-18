@@ -69,18 +69,3 @@ def test_action_type_table_matches_names():
 
 def test_every_action_has_a_name():
     assert set(A.ACTION_NAMES) == set(range(A.N_ACTIONS))
-
-
-def test_legacy47_mapping_is_injective():
-    """旧 47 次元 -> 54 次元の写像に重複が無いこと (重みの取り違えを防ぐ)"""
-    values = list(A.LEGACY47_TO_54.values())
-    assert len(values) == len(set(values))
-    assert len(A.LEGACY47_TO_54) == A.Legacy47.N_ACTIONS
-
-
-def test_legacy_declaration_targets():
-    """かつて誤っていた 3 箇所を固定する回帰テスト"""
-    assert A.LEGACY47_TO_54[A.Legacy47.TSUMO] == A.TSUMO
-    assert A.LEGACY47_TO_54[A.Legacy47.KYUSHUKYUHAI] == A.KYUSHUKYUHAI
-    assert A.LEGACY47_TO_54[A.Legacy47.PASS_RIICHI] == A.PASS_RIICHI
-    assert A.LEGACY47_TO_54[A.Legacy47.RON] == A.RON

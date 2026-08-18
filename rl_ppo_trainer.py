@@ -228,185 +228,43 @@ os.environ["MKL_NUM_THREADS"] = "1"
 # ==========================================
 # 2. ネットワーク構成要素 (SmartMahjongMultiTaskNet V2)
 # ==========================================
-def adapt_policy_state_dict(sd, target_actions=A.N_ACTIONS):
-    """
-    旧47次元チェックポイントの重みを54次元アクション空間へ移行する。
-
-    写像は actions.LEGACY47_TO_54 (= observation_action_explanation.pdf Table 5) が唯一の根拠。
-    旧空間に対応物が無い新アクション (赤ドラ打牌・チー/ポン/カンの赤変種) は、
-    意味的に最も近い旧アクションの重みで初期化する。
-    """
-    if "policy_out.weight" not in sd:
-        return sd
-    w = sd["policy_out.weight"]
-    b = sd["policy_out.bias"]
-    if w.shape[0] == target_actions:
-        return sd
-    if w.shape[0] != A.Legacy47.N_ACTIONS or target_actions != A.N_ACTIONS:
-        raise ValueError(
-            f"未知のアクション次元です: checkpoint={w.shape[0]}, target={target_actions}"
-        )
-
-    L = A.Legacy47
-    new_w = torch.zeros((A.N_ACTIONS, w.shape[1]), dtype=w.dtype)
-    new_b = torch.zeros(A.N_ACTIONS, dtype=b.dtype)
-
-    # 1) 旧空間に厳密な対応があるもの (打牌 0..33 / チー3種 / ポン / カン3種 / 立直 / ロン / ツモ / 九種 / パス2種)
-    for legacy_id, new_id in A.LEGACY47_TO_54.items():
-        new_w[new_id] = w[legacy_id]
-        new_b[new_id] = b[legacy_id]
-
-    # 2) 赤ドラ打牌 (34..36) <- 対応する通常5の打牌
-    for tile_id, red_action in A.RED_DISCARD_OF_TILE.items():
-        new_w[red_action] = w[tile_id]
-        new_b[red_action] = b[tile_id]
-
-    # 3) 赤を使う鳴き変種 <- 赤を使わない同種の鳴き
-    for red_action, base_action in (
-        (A.CHI_LEFT_RED, L.CHI_SMALL),
-        (A.CHI_MIDDLE_RED, L.CHI_MIDDLE),
-        (A.CHI_RIGHT_RED, L.CHI_LARGE),
-        (A.PON_RED, L.PON),
-    ):
-        new_w[red_action] = w[base_action]
-        new_b[red_action] = b[base_action]
-
-    sd_copy = dict(sd)
-    sd_copy["policy_out.weight"] = new_w
-    sd_copy["policy_out.bias"] = new_b
-    return sd_copy
-
-
-# --- 死んだアクションヘッドの復活 (Dead Action Head Revival) ---------------
-# 旧 SL データセットには reach / hora / pass サンプルが一切含まれていなかったため、
-# 立直・ロン・ツモ・九種・パスに対応する出力行は「初期化されたまま」学習されていない。
-# その結果「和了できる場面でパスする」「鳴ける場面で必ず鳴く」退化方策になっていた。
-# ここでそれらの行を再初期化し、麻雀の常識に沿った事前分布を与える。
-# 阶段2 で正しいラベルを持つデータセットを再構築し SL を再学習したら、この処置は不要になる。
-
-# 「和了できるなら和了する」は大半の局面でほぼ最適なので、正のバイアスで温かく起動する。
-AGARI_WARM_START_BIAS = 2.0
-# 「門前聴牌なら立直する」も既定としては妥当 (ダマは例外)。
-RIICHI_WARM_START_BIAS = 1.0
-# 鳴きロジットへの追加補正。
-#
-# 実測メモ: 旧 SL は「鳴いた局面」しか学習しておらず、鳴き/パスの選択に有効な信号を
-# 一切持たない。そのため鳴きロジットとパスロジットの差 Δ を掃引しても応答は
-# ナイフエッジ (Δ=1.5 で 6%、Δ=1.94 で 60~79%) で、人間並みの鳴き率 (25~40%) に
-# 調整することは原理的に不可能である。
-# ここでは「鳴きすぎて門前率 0 になり和了が消える」退化だけを防げばよいので、
-# 追加補正は 0 とし、パスロジットの復活 (bias 0) による自然な抑制に任せる。
-# 本来の鳴き判断は 阶段2 の PASS 負例を含むデータセットで SL を再学習して獲得する。
-DEFAULT_CALL_LOGIT_PENALTY = 0.0
-
-
 def diagnose_policy_head(sd, dead_ratio=0.5):
     """
     policy_out の各行の重みノルムを見て「一度も学習されていない行」を検出する。
     打牌行 (0..33) の中央値の dead_ratio 倍を下回る行を死行とみなす。
+
+    かつてこのプロジェクトは、SL データセットに reach / hora / pass サンプルが
+    一切含まれていなかったせいで立直・ロン・ツモ・パスの出力行が未学習のまま死んでおり、
+    「和了できる場面でパスする」「鳴ける場面で必ず鳴く」退化方策になっていた。
+    同じことが再発していないかを起動時に必ず確認する。
     """
-    w = sd["policy_out.weight"].float()
-    norms = w.norm(dim=1)
+    weight = sd["policy_out.weight"].float()
+    norms = weight.norm(dim=1)
     reference = float(norms[A.DISCARD_START : A.DISCARD_END].median())
     threshold = reference * dead_ratio
-    dead = [i for i in range(w.shape[0]) if float(norms[i]) < threshold]
+    dead = [i for i in range(weight.shape[0]) if float(norms[i]) < threshold]
     return dead, reference, threshold
 
 
-def repair_policy_head(sd, call_logit_penalty=DEFAULT_CALL_LOGIT_PENALTY, verbose=True):
+def load_policy_state(path):
     """
-    死んだ出力行を復活させ、行動事前分布を注入した state_dict を返す (in-place ではない)。
-    ネットワーク構造は一切変更しない。変わるのは policy_out の重みの初期値のみ。
+    チェックポイントからモデル重みを取り出す。
 
-    復活の方針:
-      * 意味的に対応する「生きている兄弟行」があればそれを複製する
-        (チー中/右 <- チー左、暗槓/加槓 <- 明槓、字牌打牌 <- 么九牌打牌の平均)
-      * 兄弟が無い宣言系 (立直/ロン/ツモ/九種/パス) は再初期化し、事前分布バイアスを与える
-
-    これは阶段2 でラベルを修正したデータセットを作り、阶段4 で SL を再学習するまでの
-    足場 (scaffolding) である。再学習後は MJ_REPAIR_HEAD=0 で無効化すること。
+    旧 47 次元 (pymahjong v1.0 のアクション空間) のチェックポイントは
+    ラベルが壊れたデータセットで学習されたものなので、黙って移行せずに拒否する。
     """
-    sd = dict(sd)
-    w = sd["policy_out.weight"].clone().float()
-    b = sd["policy_out.bias"].clone().float()
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    state = extract_model_state(payload)
+    actions_dim = state["policy_out.weight"].shape[0]
+    if actions_dim != A.N_ACTIONS:
+        raise SystemExit(
+            f"{path} のアクション次元は {actions_dim} で、現行の {A.N_ACTIONS} と一致しません。\n"
+            "これは旧データセット (字牌が全て 1m として解析され、立直/和了/パスの\n"
+            "サンプルが 1 件も無い) で学習された重みです。\n"
+            "data_builder.py でデータを作り直し、supervised_trainer.py で学習し直してください。"
+        )
+    return payload, state
 
-    dead, reference, threshold = diagnose_policy_head(sd)
-    dead_set = set(dead)
-    if verbose:
-        print(f" -> [Head Repair] 打牌行の重みノルム中央値={reference:.3f} (死行判定閾値={threshold:.3f})")
-        print(f" -> [Head Repair] 検出された死行 ({len(dead)}): {[A.ACTION_NAMES[i] for i in dead]}")
-    if not dead_set:
-        if verbose:
-            print(" -> [Head Repair] 死行なし。修復をスキップします")
-        return sd
-
-    repaired = []
-
-    def clone_from(target, donors, note):
-        """donors のうち生きている行の平均を target にコピーする"""
-        alive = [d for d in donors if d not in dead_set]
-        if not alive:
-            return False
-        stacked = torch.stack([w[d] for d in alive])
-        averaged = stacked.mean(dim=0)
-        # 平均は方向が打ち消し合ってノルムが縮むので、ドナーの平均ノルムに揃え直す
-        # (揃えないとロジットのスケールが小さくなり、当該アクションが選ばれにくくなる)
-        target_norm = float(stacked.norm(dim=1).mean())
-        averaged = averaged * (target_norm / max(float(averaged.norm()), 1e-8))
-        w[target] = averaged
-        b[target] = torch.stack([b[d] for d in alive]).mean()
-        repaired.append(f"{A.ACTION_NAMES[target]}<-{note}")
-        return True
-
-    # 1) 鳴きの変種: 生きている同種の鳴きから複製する
-    #    (旧データセットは全てのチーを 1 つのラベルに潰していたため、中/右チーが死んでいる)
-    for group in (A.CHI_ACTIONS, A.PON_ACTIONS, A.KAN_ACTIONS):
-        for target in group:
-            if target in dead_set:
-                clone_from(target, list(group), "同種の鳴き")
-
-    # 2) 字牌の打牌 (27..33): 么九牌の打牌行の平均から復活させる
-    #    (parse_tile の字牌バグにより、旧データセットでは字牌打牌ラベルが 1 件も存在しなかった)
-    TERMINALS = [0, 8, 9, 17, 18, 26]
-    for target in range(27, 34):
-        if target in dead_set:
-            clone_from(target, TERMINALS, "么九牌打牌の平均")
-
-    # 3) 宣言系: 対応する兄弟が存在しないので再初期化 + 事前分布バイアス
-    dead_declarations = [i for i in A.DECLARATION_ACTIONS if i in dead_set]
-    if dead_declarations:
-        fan_in = w.shape[1]
-        std = float(w[A.DISCARD_START : A.DISCARD_END].std())
-        generator = torch.Generator().manual_seed(20260818)
-        for i in dead_declarations:
-            w[i] = torch.randn(fan_in, generator=generator) * std
-            b[i] = 0.0
-            repaired.append(f"{A.ACTION_NAMES[i]}<-再初期化")
-        # 「和了できるなら和了する」は大半の局面でほぼ最適なので温かく起動する
-        b[A.RON] = AGARI_WARM_START_BIAS
-        b[A.TSUMO] = AGARI_WARM_START_BIAS
-        b[A.RIICHI] = RIICHI_WARM_START_BIAS
-        b[A.KYUSHUKYUHAI] = -1.0  # 九種九牌が正解の局面は稀
-
-    if call_logit_penalty:
-        # 鳴きロジットを一律に押し下げる。バイアス項に畳み込むため
-        # サンプリング・更新・評価のすべてで一貫し、PPO は学習でこれを打ち消せる。
-        for i in A.CALL_ACTIONS:
-            b[i] -= call_logit_penalty
-
-    if verbose:
-        print(f" -> [Head Repair] 復活: {', '.join(repaired)}")
-        if dead_declarations:
-            print(
-                f" -> [Head Repair] RON/TSUMO に +{AGARI_WARM_START_BIAS}、"
-                f"RIICHI に +{RIICHI_WARM_START_BIAS} のウォームスタートバイアス"
-            )
-        if call_logit_penalty:
-            print(f" -> [Head Repair] 鳴き {len(A.CALL_ACTIONS)} 件に -{call_logit_penalty} のロジット補正")
-
-    sd["policy_out.weight"] = w.to(sd["policy_out.weight"].dtype)
-    sd["policy_out.bias"] = b.to(sd["policy_out.bias"].dtype)
-    return sd
 
 
 class PolicyInferenceWrapper(nn.Module):
@@ -999,42 +857,53 @@ if __name__ == "__main__":
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
     sl_base_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
 
-    base_policy_path = "smart_mahjong_base_policy_v2.pth"
+    # SL の凍結ベースライン。KL 錨定と評価の基準であり、上書きしてはならない。
+    # supervised_trainer.py が sl_baseline_frozen.pth として書き出す。
+    BASE_POLICY_CANDIDATES = ("sl_baseline_frozen.pth", "smart_mahjong_base_policy_v3.pth")
+    base_policy_path = next((p for p in BASE_POLICY_CANDIDATES if os.path.exists(p)), None)
+    if base_policy_path is None:
+        raise SystemExit(
+            "SL ベースポリシーが見つかりません: "
+            + " / ".join(BASE_POLICY_CANDIDATES)
+            + "\n先に以下を実行してください:\n"
+            "  1) python data_builder.py --out data_v3 --workers <N>\n"
+            "  2) python supervised_trainer.py --data data_v3"
+        )
 
-    # 【追加】死んだアクションヘッド (立直/ロン/ツモ/九種/パス) の修復スイッチ。
-    # 旧データセットで学習された重みからリスタートする場合は必ず 1 にする。
-    # 阶段2 で正しいラベルの SL を再学習したら 0 に戻すこと。
-    REPAIR_HEAD = os.environ.get("MJ_REPAIR_HEAD", "1") == "1"
-    CALL_LOGIT_PENALTY = float(os.environ.get("MJ_CALL_PENALTY", DEFAULT_CALL_LOGIT_PENALTY))
+    # MJ_FRESH_START=1 で過去の PPO チェックポイントを無視して SL から始める。
+    # 壊れたデータセット由来の重みを誤って拾わないための明示的なスイッチ。
+    FRESH_START = os.environ.get("MJ_FRESH_START", "0") == "1"
 
     loaded_payloads: dict[str, object] = {}
 
-    def load_policy(path, repair=REPAIR_HEAD):
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+    def load_policy(path):
+        payload, state = load_policy_state(path)
         loaded_payloads[path] = payload
-        sd = adapt_policy_state_dict(extract_model_state(payload))
-        if repair:
-            sd = repair_policy_head(sd, call_logit_penalty=CALL_LOGIT_PENALTY)
-        return sd
+        return state
 
     resume_path = None
     current_phase = 1
 
-    for p in [3, 2, 1]:
-        latest_files = glob.glob(f"smart_mahjong_ppo_latest_phase{p}_iter*.pth")
-        latest_files.sort(key=os.path.getmtime, reverse=True)
+    if not FRESH_START:
+        for p in [3, 2, 1]:
+            latest_files = glob.glob(f"smart_mahjong_ppo_latest_phase{p}_iter*.pth")
+            latest_files.sort(key=os.path.getmtime, reverse=True)
 
-        candidates = []
-        if latest_files:
-            candidates.append(latest_files[0])
+            candidates = []
+            if latest_files:
+                candidates.append(latest_files[0])
 
-        candidates.extend([f"smart_mahjong_ppo_TRUE_BEST_phase{p}.pth", f"smart_mahjong_ppo_best_phase{p}.pth"])
+            candidates.extend(
+                [f"smart_mahjong_ppo_TRUE_BEST_phase{p}.pth", f"smart_mahjong_ppo_best_phase{p}.pth"]
+            )
 
-        found_path = next((path for path in candidates if os.path.exists(path)), None)
-        if found_path:
-            resume_path = found_path
-            current_phase = p
-            break
+            found_path = next((path for path in candidates if os.path.exists(path)), None)
+            if found_path:
+                resume_path = found_path
+                current_phase = p
+                break
+    else:
+        print(" -> [Info] MJ_FRESH_START=1: 過去の PPO チェックポイントを無視して SL から開始します")
 
     if resume_path:
         model.load_state_dict(load_policy(resume_path))
@@ -1081,10 +950,16 @@ if __name__ == "__main__":
     ckpt_manager = CheckpointManager(max_keep=3)
     logger = TrainingLogger()
 
-    dead_now, _, _ = diagnose_policy_head(trainer.model.state_dict())
-    print(
-        f" -> [Head Check] 起動時の死行: {[A.ACTION_NAMES[i] for i in dead_now] if dead_now else 'なし'}"
-    )
+    dead_now, ref_norm, _ = diagnose_policy_head(trainer.model.state_dict())
+    if dead_now:
+        print(
+            f"⚠️ [Head Check] 未学習の可能性がある出力行: "
+            f"{[A.ACTION_NAMES[i] for i in dead_now]}\n"
+            f"   (打牌行のノルム中央値 {ref_norm:.3f} の半分未満)\n"
+            "   データセットに該当アクションのサンプルが含まれているか確認してください。"
+        )
+    else:
+        print(f" -> [Head Check] 死行なし (打牌行のノルム中央値 {ref_norm:.3f})")
 
     trajectory_queue: mp.Queue = mp.Queue(maxsize=NUM_WORKERS * 4 * STEPS_PER_WORKER)
 

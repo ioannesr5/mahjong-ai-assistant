@@ -42,8 +42,7 @@ GROUPS = {
 def probe(ckpt_path: str, max_steps: int = 6000):
     env = rl.MultiAgentMahjongEnvWrapper()
     model = rl.SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18)
-    sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    model.load_state_dict(rl.adapt_policy_state_dict(sd))
+    model.load_state_dict(rl.load_policy_state(ckpt_path)[1])
     model.eval()
 
     state, mask, player = env.reset_hanchan()

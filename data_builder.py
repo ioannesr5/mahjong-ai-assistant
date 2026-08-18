@@ -51,7 +51,7 @@ def _use_utf8_stdout() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 FEATURE_VERSION = "256ch-v3-decision-context"
 
 # HDF5 データセット名 -> (1 サンプルあたりの形状, dtype)
@@ -64,7 +64,8 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "target_action": ((), "int16"),
     "legal_mask": ((A.N_ACTIONS,), "uint8"),
     "decision_type": ((), "int8"),
-    "target_score": ((), "float32"),
+    "target_score": ((), "float32"),  # 局収支 / 10000 (稠密)
+    "target_score_final": ((), "float32"),  # 終局順位点 (ウマ) = 本来の目的関数
     "target_tenpai": ((3,), "float32"),
     "target_danger": ((102,), "float32"),
     "target_waits": ((102,), "float32"),
@@ -104,6 +105,7 @@ def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
         "legal_mask": np.stack([s.legal_mask for s in samples]).astype(np.uint8),
         "decision_type": np.array([s.decision_type for s in samples], dtype=np.int8),
         "target_score": np.array([s.score_hand for s in samples], dtype=np.float32),
+        "target_score_final": np.array([s.score_final for s in samples], dtype=np.float32),
         "target_tenpai": np.stack([s.tenpai for s in samples]).astype(np.float32),
         "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
         "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
