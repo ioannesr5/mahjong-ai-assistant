@@ -41,7 +41,8 @@
 | `models.py` | ネットワーク定義の**唯一の定義場所** + DirectML 安全なサンプラ |
 | `supervised_trainer.py` | 教師あり学習 (合法手マスク・決定タイプ別指標・凍結ベースライン保存) |
 | `mahjong_env.py` | 自己対局環境 (公開情報を観測と突き合わせて追跡、半荘連続) |
-| `reward.py` | 報酬関数と成分分解 |
+| `placement_model.py` | **終局順位予測器 (GRP)**。点棒状況 -> 最終順位分布。方策とは独立した小さなネットワーク |
+| `reward.py` | 報酬関数と成分分解 (既定は GRP による順位点差分) |
 | `rl_ppo_trainer.py` | PPO + KL 錨定 + SIL + フェーズ課程 |
 | `probe_policy_behavior.py` | 行動プローブ (和了率・鳴き率の実測) |
 
@@ -80,6 +81,23 @@ mkdir -p archive_broken && mv smart_mahjong_*.pth archive_broken/
 
 構築後のアクション分布に `RIICHI` / `RON` / `TSUMO` / `PASS_RESPONSE` /
 `PASS_RIICHI` が並んでいることを必ず確認する。
+
+### ②' 終局順位予測器 (GRP) を学習する
+
+```bash
+.venv/Scripts/python.exe placement_model.py --max-files 30000
+```
+
+数分で終わる (実測: 4000 対局・6 epoch で約 5 秒)。`placement_model.pth` が出力される。
+
+これは**報酬の定義そのもの**を変える。局収支ではなく
+「期待順位点の変化 EV(局後) - EV(局前)」を各局の報酬にするため、
+オーラスの着順打法が初めて学習可能になる。健全性の目安:
+
+```
+東1局・全員 25000 点での期待順位点: [-0.065, -0.100, -0.088, -0.111]   <- ウマの平均 -0.1 付近
+オーラス 5万点トップ: +1.177   オーラス 1.6万点ラス: -0.782
+```
 
 ### ③ SL を学習する
 
@@ -122,6 +140,7 @@ mkdir -p archive_broken && mv smart_mahjong_*.pth archive_broken/
 | 鳴き率 | 25〜40% | PASS 負例が効いていない |
 | `[Reward]` の各成分 | payoff が主、shaping は従 | シェーピングが本来の目的を上回っている |
 | `[Head Check] 死行` | なし | 未学習の出力行が残っている |
+| `[Reward]` の `grp` と補助項の比 | 補助項 (shanten/ukeire) の合計が `grp` の 3 割以下 | シェーピングが本来の目的を上回っている。実測で ukeire が grp の **15 倍** になっていた事故がある |
 
 `ratio0` の警告は、今回発見した
 「DirectML の `Categorical` が非合法アクションを返す」級のバグを
@@ -131,61 +150,66 @@ mkdir -p archive_broken && mv smart_mahjong_*.pth archive_broken/
 
 ## 4. ハードウェア占有量の調整
 
-CPU / RAM / VRAM のどれが詰まっているかで触る場所が違う。実測値つきで示す
-(測定環境: 32 論理コア / DirectML GPU)。
+### この機体の想定値 (Ryzen 9 9950X3D / 32 GB / RX 9070 XT 16 GB)
 
-### データ構築 (`data_builder.py`) — CPU バウンド
+実測したプロセスあたりのメモリ:
 
-| 指定 | 効果 | 目安 |
+| プロセス | 実測 RSS |
+|---|---|
+| torch を import しただけ | 180 MB |
+| ロールアウト worker (torch + 環境) | **186 MB** |
+| 評価 worker (torch + 環境 + モデル 2 個) | **511 MB** |
+
+論理 32 スレッド / 物理 16 コア、実装メモリ 33.4 GB、VRAM 16 GB。
+これを踏まえた推奨設定:
+
+| 設定箇所 | 推奨値 | 根拠 |
 |---|---|---|
-| `--workers N` | 解析プロセス数。**CPU 使用率はほぼこれで決まる** | 既定 = 論理コア数 − 2。他の作業をするなら 4〜8 に落とす |
-| `--max-files N` | 対局数 = ディスクと後段の学習時間を直接決める | 上の表を参照 |
-| `--call-negative-rate` | 鳴き負例の採用率。1.0 未満でサンプル数と時間を削減 | 0.5 でサンプル約 −25% |
-| `--compression lzf/gzip/none` | `gzip` は約 2 割小さいが構築が数倍遅い | `lzf` 推奨 |
+| `data_builder.py --workers` | **14** | 物理 16 コア。解析は純 CPU バウンドなので物理コア数に寄せる。14 × 約 400 MB ≈ 5.6 GB |
+| `supervised_trainer.py --batch-size` | **512** | 16 GB VRAM に対し batch 512 で約 2.3 GB。まだ余裕があるので 1024 も試す価値あり |
+| `supervised_trainer.py --num-workers` | **8** | DataLoader。SSD なら 8 で頭打ち |
+| `supervised_trainer.py --accumulation-steps` | **2** | 実効バッチ 1024。VRAM を増やさず勾配を安定させる |
+| `rl_ppo_trainer.py` `NUM_WORKERS` | **24** | 24 × 186 MB ≈ 4.5 GB。評価と同時に走っても余裕がある。32 スレッドあるので CPU 的にはもっと積めるが、メモリと GPU 推論の待ち行列が先に飽和する |
+| `rl_ppo_trainer.py` `STEPS_PER_WORKER` | **256** | 24 × 256 = 6144 サンプル/イテレーション。更新時に一括で GPU に載って約 230 MB |
+| `mini_batch_size` | **512** | VRAM の主因。16 GB なら 1024 でも入るはず |
+| `num_eval_workers` | **12** | 12 × 511 MB ≈ 6.1 GB。ロールアウト 24 本 (4.5 GB) と同時でも 11 GB 程度 |
+| `EVAL_HANCHAN` | **500** (日常) / 2500 (里程標) | 500 なら約 25 分。2500 は約 2 時間 |
 
-RAM は 1 プロセスあたり数百 MB 程度。`--workers` を上げすぎたときはここが先に詰まる。
+同時最大メモリの見積り: ロールアウト 4.5 GB + 評価 6.1 GB + 本体 2 GB ≈ **13 GB**。
+33 GB に対して十分な余裕がある。CPU も 24 + 12 = 36 プロセスで
+32 スレッドをわずかに超える程度 (評価中はロールアウトが GPU 待ちで止まるので実質問題ない)。
 
-### SL 学習 (`supervised_trainer.py`) — GPU バウンド
+**VRAM が余っているのが一番もったいない点**なので、
+まず `--batch-size 1024` / `mini_batch_size 1024` を試して、
+DirectML が落ちないか・スループットが上がるかを確認するとよい。
 
-| 指定 | 効果 | 目安 |
-|---|---|---|
-| `--batch-size` | **VRAM の主因**。活性化がバッチに比例する | 既定 256。VRAM が足りなければ 128 / 64 |
-| `--accumulation-steps` | VRAM を増やさずに実効バッチを増やす | 実効バッチ = batch_size × accumulation_steps |
-| `--num-workers` | DataLoader のプロセス数 = CPU と RAM | 既定 6。HDD なら増やす価値あり、SSD なら 4〜6 で十分 |
-| `--epochs` | 総時間に直結 | 1 epoch の実測は上の表 |
-| `--final-value-weight` | 価値目標に占める終局順位点の割合 (0=局収支のみ / 1=順位点のみ) | 既定 0.5 |
+### 症状から引く早見表
 
-実測スループット: **1038 サンプル/秒 (batch=256、247 ms/step)**。
-`batch-size` を半分にしても総スループットはあまり変わらない (GPU が飽和していない)。
+| 症状 | 触る場所 |
+|---|---|
+| CPU を他の作業に空けたい | `data_builder --workers` を 8 に、`NUM_WORKERS` を 12 に |
+| メモリが足りない | `num_eval_workers` (1 本 511 MB) → `NUM_WORKERS` (1 本 186 MB) の順に削る |
+| VRAM が足りない | `mini_batch_size` → `--batch-size` の順に半分にする |
+| 評価が長すぎる | `EVAL_HANCHAN` を 500 に。**評価コストの 97% は CPU 上の batch=1 前向き (11.1 ms/回)** |
+| SL が長すぎる | `--max-files` を減らす (1 epoch の実測は §2 の表) |
+| 学習が遅い割に GPU が暇 | `--batch-size` を上げる。実測 1038 サンプル/秒 (batch 256) で GPU は飽和していない |
 
-### PPO (`rl_ppo_trainer.py`) — CPU と GPU の両方
+### 各パラメータの意味 (機種非依存)
 
-冒頭の定数を編集する:
-
-| 定数 | 効果 | 目安 |
-|---|---|---|
-| `NUM_WORKERS` | 自己対局プロセス数。**CPU 使用率と RAM の主因** | 既定 30。CPU を空けたいならここを下げる。1 プロセスあたり約 200 MB |
-| `STEPS_PER_WORKER` | `NUM_WORKERS × STEPS_PER_WORKER` = 1 イテレーションの経験数。更新時に**全部まとめて GPU に載る** (7680 サンプルで約 280 MB) | 既定 256 |
-| `mini_batch_size` (更新呼び出しの引数) | **VRAM の主因** | 既定 512。足りなければ 256 / 128 |
-| `trainer.ppo_epochs` | 1 バッチを何周するか = 更新時間に比例 | 既定 4 |
-| `EVAL_INTERVAL` | 評価の頻度 | 既定 500 |
-| `EVAL_HANCHAN` | 1 回の評価の半荘数。**評価時間に線形** | 既定 2500 ≈ 2.4 時間 |
-| `num_eval_workers` | 評価プロセス数。1 プロセスが CPU 上に 2 モデル (約 310 MB) を持つ | 既定 10 ≈ 3.1 GB RAM |
-| `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | worker 内の BLAS スレッド数。既に 1 に固定済み | 変更不要 |
-
-**評価が重いと感じたら最初に触るのは `EVAL_HANCHAN`。**
-日常監視は 300〜500 半荘 (約 20〜30 分) で十分で、
-里程標のときだけ 2500 に戻すのが実用的。
-
-### いま分かっているボトルネック
-
-| 症状 | 原因 | 効く対策 |
-|---|---|---|
-| 評価が数時間かかる | 評価ワーカが 1 サンプルずつ CPU 前向き (**11.1 ms/回、評価コストの 97%**)。環境自体は 0.32 ms/step しかかかっていない | 4 家分の推論を 1 バッチにまとめる (未実装、3〜4 倍speedup 見込み) |
-| SL が数日かかる | 18 ブロックの ResNet の前向き+逆伝播 | `--max-files` を減らす / epoch を減らす |
-| 平均順位の差が判定できない | n=2500 で SE≈0.022、95% CI ±0.044。**しきい値 2.40 と 2.45 の差 0.05 は誤差以下** | しきい値を 0.1 以上に緩めるか、n を 7600 以上に増やす |
-
----
+| 指定 | 効果 |
+|---|---|
+| `data_builder --workers` | 解析プロセス数。CPU 使用率はほぼこれで決まる |
+| `data_builder --max-files` | 対局数。ディスクと後段の学習時間を直接決める |
+| `data_builder --call-negative-rate` | 鳴き負例の採用率。1.0 未満でサンプル数と時間を削減 |
+| `supervised_trainer --batch-size` | VRAM の主因 (活性化がバッチに比例) |
+| `supervised_trainer --accumulation-steps` | VRAM を増やさず実効バッチを増やす |
+| `supervised_trainer --final-value-weight` | 価値目標に占める終局順位点の割合 (0=局収支のみ / 1=順位点のみ) |
+| `NUM_WORKERS` | 自己対局プロセス数。CPU と RAM の主因 |
+| `STEPS_PER_WORKER` | `NUM_WORKERS × STEPS_PER_WORKER` = 1 イテレーションの経験数。更新時に一括で GPU に載る |
+| `mini_batch_size` | PPO 更新時の VRAM の主因 |
+| `trainer.ppo_epochs` | 1 バッチを何周するか = 更新時間に比例 |
+| `EVAL_INTERVAL` / `EVAL_HANCHAN` / `num_eval_workers` | 評価の頻度・精度・並列度 |
+| `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | worker 内の BLAS スレッド数。既に 1 固定 (変更不要) |
 
 ## 5. 環境変数
 

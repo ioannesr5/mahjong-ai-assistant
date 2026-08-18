@@ -30,14 +30,30 @@ import numpy as np
 class RewardConfig:
     """全ての報酬係数。実験のたびに書き換えるのではなく、設定として保存すること。"""
 
+    # 報酬の定義。
+    #   "points" : 局収支 x hand_payoff_scale + 半荘終了時の順位ボーナス (従来)
+    #   "grp"    : 期待順位点の変化 EV(局後) - EV(局前) を各局の報酬にする
+    #
+    # "points" の問題は「東1局の 2000 点」と「オーラス3着目で2着に浮上する 2000 点」が
+    # 同じ報酬になること。麻雀の目的関数は順位なので、これでは着順打法が学習できない。
+    # "grp" は全局にわたって telescope するため、合計は必ず
+    # 「最終順位点 - 開始時の期待値」に一致する = 順位を密な報酬へ正しく分解できる。
+    mode: str = "grp"
+
     # 局終了時の素点変動 (点) をこの倍率で報酬にする。満貫直撃 ≈ 8000 点 -> 0.8
     hand_payoff_scale: float = 1.0 / 10000.0
     # 半荘終了時の順位ボーナス (ウマ)。4 位の罰を重くして避 4 の本能を作る
     rank_bonus: tuple[float, float, float, float] = (1.2, 0.3, -0.1, -1.8)
-    # 向聴数が 1 下がるごとの報酬 (phase 別)
-    shanten_weight: dict[int, float] = field(default_factory=lambda: {1: 0.02, 2: 0.005, 3: 0.0})
-    # 受入れ枚数 1 枚あたりの報酬 (phase 別)。Phase 3 は純粋 RL なので 0
-    ukeire_weight: dict[int, float] = field(default_factory=lambda: {1: 0.0005, 2: 0.0002, 3: 0.0})
+    # --- 補助シェーピング -------------------------------------------------
+    # 【実測に基づく再調整】旧設定 (shanten 0.02 / ukeire 0.0005) で 1 半荘あたりの
+    # 累積を測ったところ shanten=+0.49、ukeire=+7.33 に対し、本来の目的である
+    # GRP 報酬は +0.49 しかなかった。つまり受入れシェーピングが真の目的関数の
+    # **15 倍** の強さで方策を引っ張っており、「牌効率だけ良くて順位を取らない AI」に
+    # なる構造だった。順位点のレンジ (±1.8) に対して補助信号は 1 割程度に抑える。
+    #
+    # 目安: 1 半荘あたりの累積が shanten ≈ 0.15、ukeire ≈ 0.15 になるよう較正した値。
+    shanten_weight: dict[int, float] = field(default_factory=lambda: {1: 6e-3, 2: 2e-3, 3: 0.0})
+    ukeire_weight: dict[int, float] = field(default_factory=lambda: {1: 1e-5, 2: 3e-6, 3: 0.0})
     # 非合法手のペナルティ。マスクが正しければ発生しないはずの値
     illegal_penalty: float = -1.0
 
@@ -49,6 +65,7 @@ class RewardConfig:
 
     def as_dict(self) -> dict:
         return {
+            "mode": self.mode,
             "hand_payoff_scale": self.hand_payoff_scale,
             "rank_bonus": list(self.rank_bonus),
             "shanten_weight": dict(self.shanten_weight),
@@ -57,7 +74,7 @@ class RewardConfig:
         }
 
 
-COMPONENTS = ("payoff", "rank", "shanten", "ukeire", "illegal")
+COMPONENTS = ("payoff", "rank", "grp", "shanten", "ukeire", "illegal")
 
 
 class RewardDecomposition:
@@ -124,3 +141,36 @@ def ukeire_count(shanten_calculator, tiles34: np.ndarray, discard_tile: int) -> 
             pass
         tiles[tile_id] -= 1
     return total
+
+
+def grp_hand_reward(evaluator, config: RewardConfig, info: dict, seat: int = 0) -> float:
+    """
+    1 局ぶんの GRP 報酬 = EV_順位点(局後) - EV_順位点(局前)。
+
+    半荘が終わった局では「局後」の期待値の代わりに **実際の順位点** を使う。
+    こうすると 1 半荘の報酬の総和が
+
+        (実際の順位点) - EV(開始局面)
+
+    に telescope し、方策は「最終順位点の最大化」を密な報酬として最適化できる。
+    """
+    before = info.get("kyoku_before")
+    if before is None:
+        return 0.0
+    before_ev = evaluator.expected_placement(
+        before["scores"], seat, before["bakaze"], before["kyoku"],
+        before["honba"], before["kyotaku"], before["oya"],
+    )
+
+    after = info.get("kyoku_after")
+    if after is None:
+        final_scores = info.get("final_scores") or info.get("scores")
+        if final_scores is None:
+            return 0.0
+        after_ev = config.rank_bonus[min(rank_of(final_scores, seat), 3)]
+    else:
+        after_ev = evaluator.expected_placement(
+            after["scores"], seat, after["bakaze"], after["kyoku"],
+            after["honba"], after["kyotaku"], after["oya"],
+        )
+    return float(after_ev - before_ev)

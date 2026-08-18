@@ -24,10 +24,12 @@ from models import (
     directml_safe_masked_sample,
     masked_log_probs,
 )
+from placement_model import GRP_WEIGHTS_PATH, GRPEvaluator
 from reward import (
     COMPONENTS,
     RewardConfig,
     RewardDecomposition,
+    grp_hand_reward,
     hanchan_rank_bonus,
     rank_of,
     ukeire_count,
@@ -419,6 +421,7 @@ def async_environment_worker(
     env = MultiAgentMahjongEnvWrapper()
     reward_config = reward_config or RewardConfig()
     decomposition = RewardDecomposition()
+    grp = GRPEvaluator(GRP_WEIGHTS_PATH) if reward_config.mode == "grp" else None
 
     state_dict, mask, current_player = env.reset()
     pending_transition = None
@@ -495,13 +498,21 @@ def async_environment_worker(
         # 【変更】報酬の計算は環境から reward.py へ移した。
         # 環境は「何が起きたか」だけを返し、それをどう評価するかはここで一元管理する。
         step_reward = 0.0
-        if info["hand_done"]:
-            step_reward += decomposition.add(
-                "payoff", info["hand_payoff_p0"] * reward_config.hand_payoff_scale
-            )
-        if done and "final_scores" in info:
-            bonus, _rank = hanchan_rank_bonus(reward_config, info["final_scores"])
-            step_reward += decomposition.add("rank", bonus)
+        if reward_config.mode == "grp":
+            # 期待順位点の変化。全局で telescope するので局収支と順位ボーナスは足さない
+            # (足すと同じものを二重に数えることになる)。
+            if info["hand_done"]:
+                step_reward += decomposition.add(
+                    "grp", grp_hand_reward(grp, reward_config, info, seat=0)
+                )
+        else:
+            if info["hand_done"]:
+                step_reward += decomposition.add(
+                    "payoff", info["hand_payoff_p0"] * reward_config.hand_payoff_scale
+                )
+            if done and "final_scores" in info:
+                bonus, _rank = hanchan_rank_bonus(reward_config, info["final_scores"])
+                step_reward += decomposition.add("rank", bonus)
 
         if info["p0_win"]:
             local_metrics["win_count"] += 1
@@ -846,6 +857,12 @@ if __name__ == "__main__":
     EVAL_HANCHAN = 2500
 
     reward_config = RewardConfig()
+    if reward_config.mode == "grp" and not os.path.exists(GRP_WEIGHTS_PATH):
+        raise SystemExit(
+            f"順位予測器 {GRP_WEIGHTS_PATH} が見つかりません。\n"
+            "先に `python placement_model.py --max-files 30000` を実行してください (数分)。\n"
+            "素点ベースの報酬に戻すなら reward.RewardConfig.mode を \"points\" にしてください。"
+        )
     print(f" -> [Reward] 報酬設定: {reward_config.as_dict()}")
     TARGET_BUFFER_SIZE = NUM_WORKERS * STEPS_PER_WORKER
 

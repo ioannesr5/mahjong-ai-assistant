@@ -143,6 +143,15 @@ class MultiAgentMahjongEnvWrapper:
             honba=self.honba,
             kyoutaku=self.kyotaku,
         )
+        # GRP 報酬の「局前」側。env.reset に渡した値そのものを保存する。
+        self.kyoku_start_state = {
+            "scores": [int(x) for x in self.scores],
+            "bakaze": self.bakaze,
+            "kyoku": self.kyoku,
+            "honba": self.honba,
+            "kyotaku": self.kyotaku,
+            "oya": self.oya,
+        }
         self.seats = [_Seat() for _ in range(4)]
         self.discard_events: list[tuple[int, str, bool]] = []
         self.dora_indicators: list[str] = []
@@ -521,7 +530,21 @@ class MultiAgentMahjongEnvWrapper:
             info["payoffs"] = [int(d) for d in deltas]
             info["hand_payoff_p0"] = float(deltas[0])
             info["scores"] = [int(x) for x in new_scores]
+            info["kyoku_before"] = dict(self.kyoku_start_state)
             self._advance_kyoku(deltas)
+            # _advance_kyoku 後の値は「次局」の状況。半荘が終わっていれば次局は無い。
+            info["kyoku_after"] = (
+                None
+                if self.is_hanchan_done
+                else {
+                    "scores": [int(x) for x in self.scores],
+                    "bakaze": self.bakaze,
+                    "kyoku": self.kyoku,
+                    "honba": self.honba,
+                    "kyotaku": self.kyotaku,
+                    "oya": self.oya,
+                }
+            )
 
             if self.is_hanchan_done:
                 self.current_player = p
