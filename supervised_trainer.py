@@ -342,7 +342,7 @@ def train_supervised_multitask(
     batch_size=256,
     accumulation_steps=4,
     lr=1e-4,
-    patience=4,
+    patience=20,
     num_workers=6,
     val_interval=4000,
     val_samples=60000,
@@ -462,6 +462,12 @@ def train_supervised_multitask(
     total_steps = steps_per_epoch * epochs
     print(f"1 エポック = {steps_per_epoch:,} ステップ  総ステップ = {total_steps:,}")
     print(f"検証間隔 = {val_interval:,} ステップ  検証サンプル = {val_samples:,} 件")
+    # 【注意】patience は「検証何回ぶん」であって「エポック何回ぶん」ではない。
+    # 検証をエポック単位からステップ単位に変えたとき、patience=4 のままだと
+    # 「4 エポック (127 時間) 改善なし」が「4 検証 (2.5 時間) 改善なし」に化け、
+    # ノイズで誤って早期終了してしまう。
+    print(f"早期終了 = 検証 {patience} 回連続で改善なし "
+          f"(= 約 {patience * val_interval * batch_size / 927 / 3600:.1f} 時間ぶん)")
 
     step = 0
     start_epoch = 0
@@ -644,7 +650,8 @@ if __name__ == "__main__":
     ap.add_argument("--batch-size", type=int, default=256)
     ap.add_argument("--accumulation-steps", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--patience", type=int, default=4)
+    ap.add_argument("--patience", type=int, default=20,
+                    help="この回数だけ検証で改善しなければ打ち切る (検証は --val-interval 毎)")
     ap.add_argument("--num-workers", type=int, default=6)
     ap.add_argument(
         "--final-value-weight", type=float, default=0.5,

@@ -131,6 +131,7 @@ def stage_sl(args) -> None:
         "--accumulation-steps", str(args.accumulation_steps),
         "--val-interval", str(args.val_interval),
         "--val-samples", str(args.val_samples),
+        "--patience", str(args.patience),
     ]
     # エポック数は既定ではサンプル予算から自動計算させる
     if args.epochs is not None:
@@ -531,6 +532,8 @@ def main() -> int:
                     help="SL で見る総サンプル数の予算")
     ap.add_argument("--val-interval", type=int, default=4000)
     ap.add_argument("--val-samples", type=int, default=60000)
+    ap.add_argument("--patience", type=int, default=20,
+                    help="検証で改善しない回数の上限 (エポック数ではない)")
     ap.add_argument("--probe-steps", type=int, default=6000)
     args = ap.parse_args()
 
