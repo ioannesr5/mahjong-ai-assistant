@@ -1,0 +1,25 @@
+{
+  "checkpoint": "sl_baseline_frozen.pth",
+  "p0_steps": 1467,
+  "available": {
+    "chi": 200,
+    "pon": 116,
+    "kan": 21,
+    "riichi": 42,
+    "ron": 14,
+    "tsumo": 8,
+    "pass": 358
+  },
+  "taken": {
+    "chi": 14,
+    "pon": 31,
+    "kan": 12,
+    "riichi": 10,
+    "ron": 14,
+    "tsumo": 8,
+    "pass": 289
+  },
+  "call_rate": 0.16913946587537093,
+  "agari_rate": 1.0,
+  "riichi_opportunities": 42
+}
