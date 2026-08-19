@@ -357,6 +357,7 @@ def train_supervised_multitask(
     final_value_weight=0.5,
     seed=20260818,
     tag="",
+    max_steps=None,
 ):
     # tag を付けると成果物のファイル名がすべて分岐する。
     # 切り分け実験を本番の学習状態に混ぜない (再開もしない / 上書きもしない) ための仕組み。
@@ -473,6 +474,11 @@ def train_supervised_multitask(
     # ------------------------------------------------------------------
     steps_per_epoch = len(train_loader)
     total_steps = steps_per_epoch * epochs
+    # 【注意】--max-samples はエポック数を逆算するためだけに使われるので、
+    # データセットより小さい値を渡しても max(1, ...) で 1 エポック = 全件になる。
+    # 短い切り分け実験をしたいときは max_steps で実際に打ち切る。
+    if max_steps:
+        total_steps = min(total_steps, int(max_steps))
     print(f"1 エポック = {steps_per_epoch:,} ステップ  総ステップ = {total_steps:,}")
     print(f"検証間隔 = {val_interval:,} ステップ  検証サンプル = {val_samples:,} 件")
     # 【注意】patience は「検証何回ぶん」であって「エポック何回ぶん」ではない。
@@ -556,6 +562,9 @@ def train_supervised_multitask(
             running += float(total)
             running_n += 1
             throughput_samples += len(batch["target_action"])
+            if max_steps and step >= int(max_steps):
+                print(f"\n*** 打ち切り: max-steps {int(max_steps):,} に到達しました ***")
+                stop = True
             if step % 50 == 0:
                 elapsed = time.time() - throughput_start
                 if elapsed > 0:
@@ -698,6 +707,9 @@ if __name__ == "__main__":
     ap.add_argument("--patience", type=int, default=20,
                     help="この回数だけ検証で改善しなければ打ち切る (検証は --val-interval 毎)")
     ap.add_argument("--num-workers", type=int, default=6)
+    ap.add_argument("--max-steps", type=int, default=None,
+                    help="この step 数で打ち切る。短い切り分け実験用 "
+                         "(--max-samples はエポック数の逆算にしか使われない点に注意)")
     ap.add_argument(
         "--tag", default="",
         help="成果物のファイル名に付ける接尾辞。切り分け実験用 "
@@ -741,4 +753,5 @@ if __name__ == "__main__":
         val_interval=args.val_interval,
         val_samples=args.val_samples,
         tag=args.tag,
+        max_steps=args.max_steps,
     )
