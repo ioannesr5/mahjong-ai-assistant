@@ -56,6 +56,13 @@ from state_codec import unpack_state
 # 成果物のパスは train_supervised_multitask(tag=...) の中で組み立てる。
 # 既定 (tag="") のときは従来どおり sl_train_state.pth / sl_history.csv になる。
 
+# 学習履歴 CSV の列。ここを変えたら既存ファイルは自動で退避される。
+HISTORY_COLUMNS = (
+    "step", "epoch", "lr", "train_loss", "val_loss",
+    "acc_discard", "acc_response", "acc_riichi", "top3",
+    "value_mae", "tenpai_acc", "waits_f1", "samples_per_sec", "grad_norm",
+)
+
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
@@ -637,16 +644,24 @@ def train_supervised_multitask(
                 # 【追加】改善したときだけ指標を保存していると、
                 # 「最良が最初の検証のまま止まっている」ときに途中経過が一切残らず、
                 # 何が起きているのか後から追えない。毎回 CSV に落とす。
+                # 【注意】列を追加したあと既存ファイルに追記すると、
+                # 「ヘッダは 13 列なのに以降の行は 14 列」というズレたファイルになる
+                # (実際に grad_norm を足したときにこれが起きた)。
+                # ヘッダが想定と違うときは古いファイルを退避して書き直す。
+                header = HISTORY_COLUMNS
                 new_file = not os.path.exists(path_history)
+                if not new_file:
+                    with open(path_history, newline="", encoding="utf-8") as fh:
+                        existing = next(csv.reader(fh), [])
+                    if existing != list(header):
+                        backup = f"{os.path.splitext(path_history)[0]}.old.csv"
+                        os.replace(path_history, backup)
+                        print(f"   -> [Info] 履歴の列が変わったので {backup} に退避しました")
+                        new_file = True
                 with open(path_history, "a", newline="", encoding="utf-8") as fh:
                     writer = csv.writer(fh)
                     if new_file:
-                        writer.writerow([
-                            "step", "epoch", "lr", "train_loss", "val_loss",
-                            "acc_discard", "acc_response", "acc_riichi", "top3",
-                            "value_mae", "tenpai_acc", "waits_f1", "samples_per_sec",
-                            "grad_norm",
-                        ])
+                        writer.writerow(header)
                     writer.writerow([
                         step, epoch + 1, f"{scheduler.get_last_lr()[0]:.3e}",
                         f"{train_loss:.4f}", f"{val_loss:.4f}",
