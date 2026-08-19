@@ -21,6 +21,7 @@ from models import (
     DirectMLSafeAdamW,
     SmartMahjongMultiTaskNet,
     directml_safe_bce_with_logits,
+    directml_safe_huber,
     directml_safe_masked_sample,
     masked_log_probs,
 )
@@ -770,8 +771,11 @@ class PPOKLPenaltyTrainer:
                 policy_loss = -torch.min(surr1, surr2).mean()
 
                 v_clipped = mb_old_values + torch.clamp(new_values - mb_old_values, -self.clip_eps, self.clip_eps)
-                vf_loss1 = F.smooth_l1_loss(new_values, mb_returns, reduction="none")
-                vf_loss2 = F.smooth_l1_loss(v_clipped, mb_returns, reduction="none")
+                # 【重大】F.smooth_l1_loss は DirectML では使えない。この損失を
+                # 和に加えるだけで方策側の勾配まで 1/6600 に潰れる (SL で実測)。
+                # models.directml_safe_huber の docstring を参照。
+                vf_loss1 = directml_safe_huber(new_values, mb_returns, 1.0, reduction="none")
+                vf_loss2 = directml_safe_huber(v_clipped, mb_returns, 1.0, reduction="none")
                 value_loss = torch.max(vf_loss1, vf_loss2).mean()
 
                 # 信頼できる次元のみに条件付けた KL (48..53 は SL 事前分布が死んでいるため除外)

@@ -38,7 +38,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_directml
-from torch import nn
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
@@ -49,6 +48,7 @@ from models import (
     DirectMLSafeAdamW,
     SmartMahjongMultiTaskNet,
     directml_safe_bce_with_logits,
+    directml_safe_huber,
     directml_safe_weighted_bce,
 )
 from state_codec import unpack_state
@@ -419,7 +419,10 @@ def train_supervised_multitask(
     # t_waits の正例率は実測 0.76%。そのままでは全て 0 と予測するのが最適解になる。
     # t_waits の正例率は実測 0.76%。重み無しでは「全て 0」と答えるのが最適解になる。
     waits_pos_weight = 20.0
-    huber = nn.SmoothL1Loss(beta=0.5)
+    # 【重大】nn.SmoothL1Loss は DirectML では使えない。和に加えるだけで
+    # (係数が 0.0 であっても) 同じグラフ内の全ての勾配が 1/6600 に潰れる。
+    # 詳細と実測値は models.directml_safe_huber の docstring を参照。
+    huber_beta = 0.5
 
     best_val = float("inf")
     stall = 0
@@ -445,17 +448,22 @@ def train_supervised_multitask(
         loss_policy, masked_logits = masked_cross_entropy(
             logits, legal, target, label_smoothing=label_smoothing
         )
-        loss_value = huber(value.squeeze(-1), value_true)
-        loss_tenpai = directml_safe_bce_with_logits(tenpai, tenpai_true)
-        loss_danger = directml_safe_bce_with_logits(danger, danger_true)
-        loss_waits = directml_safe_weighted_bce(waits, waits_true, waits_pos_weight)
-        total = (
-            lambda_policy * loss_policy
-            + lambda_value * loss_value
-            + lambda_tenpai * loss_tenpai
-            + lambda_danger * loss_danger
-            + lambda_waits * loss_waits
-        )
+        # 重み 0 の項は計算グラフに載せない (勾配はどうせ 0 なので、単純に無駄)。
+        # 切り分け実験で補助頭だけを止めたいときにも使う。
+        zero = torch.zeros((), device=logits.device)
+        loss_value = (directml_safe_huber(value.squeeze(-1), value_true, huber_beta)
+                      if lambda_value else zero)
+        loss_tenpai = (directml_safe_bce_with_logits(tenpai, tenpai_true)
+                       if lambda_tenpai else zero)
+        loss_danger = (directml_safe_bce_with_logits(danger, danger_true)
+                       if lambda_danger else zero)
+        loss_waits = (directml_safe_weighted_bce(waits, waits_true, waits_pos_weight)
+                      if lambda_waits else zero)
+        total = lambda_policy * loss_policy
+        for _w, _l in ((lambda_value, loss_value), (lambda_tenpai, loss_tenpai),
+                       (lambda_danger, loss_danger), (lambda_waits, loss_waits)):
+            if _w:
+                total = total + _w * _l
         parts = {
             "policy": float(loss_policy),
             "value": float(loss_value),

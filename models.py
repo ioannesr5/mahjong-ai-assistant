@@ -250,3 +250,32 @@ def directml_safe_weighted_bce(logits, targets, pos_weight=1.0):
     probs = torch.clamp(torch.sigmoid(logits), 1e-7, 1.0 - 1e-7)
     loss = -(pos_weight * targets * torch.log(probs) + (1.0 - targets) * torch.log(1.0 - probs))
     return loss.mean()
+
+
+def directml_safe_huber(pred, target, beta: float = 1.0, reduction: str = "mean"):
+    """
+    Huber (SmoothL1) 損失を基本演算だけで組み立てたもの。
+
+    【重大】nn.SmoothL1Loss / F.smooth_l1_loss を DirectML で使ってはいけない。
+    この損失を **和に加えるだけで、係数が 0.0 であっても** 同じ計算グラフ内の
+    他の全ての勾配が壊れる。実測 (39M パラメータ、バッチ 256):
+
+        loss = policy                            -> |grad| = 8.660
+        loss = policy + 0.0 * SmoothL1Loss(...)  -> |grad| = 0.0013   (1/6600)
+        loss = policy + 0.0 * この関数            -> |grad| = 8.851   (正常)
+        loss = policy + 0.0 * MSE                -> |grad| = 8.702   (正常)
+
+    前向きの損失値は正しいまま勾配だけが潰れるため、極めて発見しにくい。
+    Adam は勾配の大きさに不変なので、潰れた勾配でも学習率どおりに更新を続け、
+    モデルはパラメータ空間をランダムウォークして損失が単調増加する。
+
+    beta は nn.SmoothL1Loss と同じ意味 (|d| < beta で二次、それ以外で線形)。
+    """
+    diff = pred - target
+    abs_diff = diff.abs()
+    loss = torch.where(abs_diff < beta, 0.5 * diff * diff / beta, abs_diff - 0.5 * beta)
+    if reduction == "none":
+        return loss
+    if reduction == "sum":
+        return loss.sum()
+    return loss.mean()
