@@ -1,3 +1,4 @@
+import argparse
 import csv
 import gc
 import glob
@@ -866,8 +867,27 @@ if __name__ == "__main__":
     print("🚀 PPO マルチエージェント自己対局 (動的フェーズ統合 & 安全なチェックポイント保存)")
     print("=" * 60)
 
-    NUM_WORKERS = 30
-    STEPS_PER_WORKER = 256
+    # --- ハイパーパラメータ -------------------------------------------------
+    # 【重要】これらは PPO の value loss が壊れていた (F.smooth_l1_loss の DirectML 不具合)
+    # 時期に観察して決めた値なので、そのまま信用してはいけない。
+    # 少ない worker / 短い評価で挙動を確かめられるよう、CLI から上書きできる。
+    ap = argparse.ArgumentParser(description="PPO マルチエージェント自己対局")
+    ap.add_argument("--num-workers", type=int, default=30)
+    ap.add_argument("--steps-per-worker", type=int, default=256)
+    ap.add_argument("--eval-interval", type=int, default=500, help="何イテレーションごとに評価するか")
+    ap.add_argument("--eval-hanchan", type=int, default=2500, help="1 回の評価で回す半荘数")
+    ap.add_argument("--lr", type=float, default=None,
+                    help="指定するとフェーズ既定の学習率を上書きする (既定 1.5e-4/3e-5/1e-5)")
+    ap.add_argument("--kl-beta", type=float, default=None,
+                    help="指定するとフェーズ既定の KL 係数を上書きする (既定 0.01/0.03/0.05)")
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--max-iterations", type=int, default=None,
+                    help="このイテレーション数で打ち切る (スモークテスト用)")
+    ap.add_argument("--rank-target", type=float, default=2.40)
+    cli = ap.parse_args()
+
+    NUM_WORKERS = cli.num_workers
+    STEPS_PER_WORKER = cli.steps_per_worker
 
     # --- 学習制御のしきい値 (旧: 関数内に直書き) ---------------------------
     # プラトー判定は「直近 N 回の評価順位の回帰直線」で行う。
@@ -875,12 +895,15 @@ if __name__ == "__main__":
     PLATEAU_SLOPE_MAX = 0.02  # 順位の傾き (1 評価あたりの改善量)
     PLATEAU_RESID_MAX = 0.06  # 回帰残差の標準偏差
     # 昇格の黄金指標。RANK_TARGET を切れば無条件、そうでなければ素点条件つき
-    RANK_TARGET = 2.40
-    RANK_TARGET_SOFT = 2.45
+    RANK_TARGET = cli.rank_target
+    RANK_TARGET_SOFT = RANK_TARGET + 0.05
     NET_TARGET_SOFT = -1200.0
     PHASE2_WIN_RATE_MIN = 0.05  # 流局聴牌罰符だけで昇格するのを防ぐ
-    EVAL_INTERVAL = 500
-    EVAL_HANCHAN = 2500
+    EVAL_INTERVAL = cli.eval_interval
+    EVAL_HANCHAN = cli.eval_hanchan
+    print(f" -> [Config] workers={NUM_WORKERS} steps/worker={STEPS_PER_WORKER} "
+          f"ppo_epochs={cli.ppo_epochs} eval={EVAL_HANCHAN} 半荘/{EVAL_INTERVAL} iter"
+          + (f" max_iter={cli.max_iterations}" if cli.max_iterations else ""))
 
     reward_config = RewardConfig()
     if reward_config.mode == "grp" and not os.path.exists(GRP_WEIGHTS_PATH):
@@ -981,12 +1004,15 @@ if __name__ == "__main__":
 
     phase_lr_map = {1: 1.5e-4, 2: 3e-5, 3: 1e-5}
     phase_kl_map = {1: 0.01, 2: 0.03, 3: 0.05}
-    current_lr = phase_lr_map[current_phase]
-    current_kl = phase_kl_map[current_phase]
+    current_lr = cli.lr if cli.lr is not None else phase_lr_map[current_phase]
+    current_kl = cli.kl_beta if cli.kl_beta is not None else phase_kl_map[current_phase]
+    if cli.lr is not None or cli.kl_beta is not None:
+        print(" -> [Config] CLI でフェーズ既定の学習率 / KL 係数を上書きしました")
     print(f" -> [Info] 現在のシステム設定: Phase = {current_phase}, 学習率 = {current_lr}, KLペナルティ = {current_kl}")
 
     trainer = PPOKLPenaltyTrainer(
-        model, sl_base_model, device, num_workers=NUM_WORKERS, lr=current_lr, kl_beta=current_kl
+        model, sl_base_model, device, num_workers=NUM_WORKERS, lr=current_lr,
+        kl_beta=current_kl, ppo_epochs=cli.ppo_epochs
     )
     # 【修正】サンプリングは常に eval モード (Dropout 無効・BN は移動平均) で行う
     trainer.model.eval()
@@ -1065,6 +1091,9 @@ if __name__ == "__main__":
 
     try:
         while True:
+            if cli.max_iterations and it >= cli.max_iterations:
+                print(f"\n*** 打ち切り: max-iterations {cli.max_iterations} に到達しました ***")
+                break
             it += 1
             iteration_reward = 0.0
             added_steps = 0
