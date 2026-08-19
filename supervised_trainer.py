@@ -53,8 +53,8 @@ from models import (
 )
 from state_codec import unpack_state
 
-SL_RESUME_PATH = "sl_train_state.pth"
-SL_HISTORY_CSV = "sl_history.csv"
+# 成果物のパスは train_supervised_multitask(tag=...) の中で組み立てる。
+# 既定 (tag="") のときは従来どおり sl_train_state.pth / sl_history.csv になる。
 
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
@@ -356,7 +356,18 @@ def train_supervised_multitask(
     label_smoothing=0.02,
     final_value_weight=0.5,
     seed=20260818,
+    tag="",
 ):
+    # tag を付けると成果物のファイル名がすべて分岐する。
+    # 切り分け実験を本番の学習状態に混ぜない (再開もしない / 上書きもしない) ための仕組み。
+    suffix = f"_{tag}" if tag else ""
+    path_base = f"smart_mahjong_base_policy_v3{suffix}.pth"
+    path_frozen = f"sl_baseline_frozen{suffix}.pth"
+    path_metrics = f"sl_metrics_v3{suffix}.json"
+    path_resume = f"sl_train_state{suffix}.pth"
+    path_history = f"sl_history{suffix}.csv"
+    path_curve = f"training_curve_sl_v3{suffix}.png"
+
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -478,9 +489,9 @@ def train_supervised_multitask(
 
     # --- 中断からの再開 -------------------------------------------------
     # 数日かかる学習なので、落ちたときに最初からやり直しにならないようにする。
-    if os.path.exists(SL_RESUME_PATH):
+    if os.path.exists(path_resume):
         try:
-            state = torch.load(SL_RESUME_PATH, map_location="cpu", weights_only=False)
+            state = torch.load(path_resume, map_location="cpu", weights_only=False)
             model.load_state_dict(state["model"])
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
@@ -489,7 +500,7 @@ def train_supervised_multitask(
             best_val = float(state.get("best_val", float("inf")))
             stall = int(state.get("stall", 0))
             print(
-                f" -> [Resume] {SL_RESUME_PATH} から再開します "
+                f" -> [Resume] {path_resume} から再開します "
                 f"(step={step:,}, best_val={best_val:.4f})"
             )
         except Exception as exc:
@@ -582,8 +593,8 @@ def train_supervised_multitask(
                 # 【追加】改善したときだけ指標を保存していると、
                 # 「最良が最初の検証のまま止まっている」ときに途中経過が一切残らず、
                 # 何が起きているのか後から追えない。毎回 CSV に落とす。
-                new_file = not os.path.exists(SL_HISTORY_CSV)
-                with open(SL_HISTORY_CSV, "a", newline="", encoding="utf-8") as fh:
+                new_file = not os.path.exists(path_history)
+                with open(path_history, "a", newline="", encoding="utf-8") as fh:
                     writer = csv.writer(fh)
                     if new_file:
                         writer.writerow([
@@ -615,12 +626,12 @@ def train_supervised_multitask(
                     best_val = val_loss
                     stall = 0
                     weights = model.state_dict()
-                    torch.save(weights, "smart_mahjong_base_policy_v3.pth")
+                    torch.save(weights, path_base)
                     # 【重要】凍結ベースラインも毎回書く。
                     # 学習終了時にだけ書いていると、数日かかる学習を途中で止めた場合に
                     # このファイルが存在せず、後段のパイプラインが進めなくなる。
-                    torch.save(weights, "sl_baseline_frozen.pth")
-                    with open("sl_metrics_v3.json", "w", encoding="utf-8") as fh:
+                    torch.save(weights, path_frozen)
+                    with open(path_metrics, "w", encoding="utf-8") as fh:
                         json.dump(
                             {"step": step, "epoch": epoch + 1, "val_loss": val_loss, **summary},
                             fh, indent=2,
@@ -641,7 +652,7 @@ def train_supervised_multitask(
                         "optimizer": optimizer.state_dict(),
                         "scheduler": scheduler.state_dict(),
                     },
-                    SL_RESUME_PATH,
+                    path_resume,
                 )
 
                 if stall >= patience:
@@ -650,17 +661,17 @@ def train_supervised_multitask(
                     break
         pbar.close()
 
-    plot_training_history(history)
+    plot_training_history(history, out_path=path_curve)
 
     # 凍結ベースラインは検証のたびに書いているが、最後にもう一度そろえておく。
     # (以後の全実験の恒久的な比較基準。RL の rolling baseline とは別物)
-    if os.path.exists("smart_mahjong_base_policy_v3.pth"):
-        frozen = torch.load("smart_mahjong_base_policy_v3.pth", map_location="cpu", weights_only=False)
-        torch.save(frozen, "sl_baseline_frozen.pth")
-        print(" -> [Info] 凍結ベースラインを保存しました: sl_baseline_frozen.pth")
+    if os.path.exists(path_base):
+        frozen = torch.load(path_base, map_location="cpu", weights_only=False)
+        torch.save(frozen, path_frozen)
+        print(f" -> [Info] 凍結ベースラインを保存しました: {path_frozen}")
 
     # 死行チェック: 立直/ロン/ツモの重みノルムが打牌行と同程度あるか
-    weight = torch.load("smart_mahjong_base_policy_v3.pth", map_location="cpu", weights_only=False)[
+    weight = torch.load(path_base, map_location="cpu", weights_only=False)[
         "policy_out.weight"
     ].float()
     norms = weight.norm(dim=1)
@@ -687,6 +698,11 @@ if __name__ == "__main__":
     ap.add_argument("--patience", type=int, default=20,
                     help="この回数だけ検証で改善しなければ打ち切る (検証は --val-interval 毎)")
     ap.add_argument("--num-workers", type=int, default=6)
+    ap.add_argument(
+        "--tag", default="",
+        help="成果物のファイル名に付ける接尾辞。切り分け実験用 "
+             "(例 --tag probe -> sl_history_probe.csv)。本番の再開状態には触れない",
+    )
     ap.add_argument(
         "--final-value-weight", type=float, default=0.5,
         help="価値目標に占める終局順位点の重み (0=局収支のみ, 1=順位点のみ)",
@@ -724,4 +740,5 @@ if __name__ == "__main__":
         final_value_weight=args.final_value_weight,
         val_interval=args.val_interval,
         val_samples=args.val_samples,
+        tag=args.tag,
     )
