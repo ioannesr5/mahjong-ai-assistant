@@ -39,7 +39,7 @@ import torch
 import torch.nn.functional as F
 import torch_directml
 from torch import nn
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
@@ -358,6 +358,7 @@ def train_supervised_multitask(
     seed=20260818,
     tag="",
     max_steps=None,
+    no_warmup=False,
 ):
     # tag を付けると成果物のファイル名がすべて分岐する。
     # 切り分け実験を本番の学習状態に混ぜない (再開もしない / 上書きもしない) ための仕組み。
@@ -402,14 +403,18 @@ def train_supervised_multitask(
     # スケジューラは「検証サイクル」ごとに進める (エポックではなく)
     cycles = max(2, (len(train_loader) * epochs) // max(1, val_interval))
     warmup_cycles = max(1, cycles // 20)
-    scheduler = SequentialLR(
-        optimizer,
-        schedulers=[
-            LinearLR(optimizer, start_factor=0.01, total_iters=warmup_cycles),
-            CosineAnnealingLR(optimizer, T_max=max(1, cycles - warmup_cycles), eta_min=1e-6),
-        ],
-        milestones=[warmup_cycles],
-    )
+    if no_warmup:
+        # 切り分け用: 学習率を lr のまま固定する (warmup も cosine もかけない)
+        scheduler = LambdaLR(optimizer, lr_lambda=lambda _cycle: 1.0)
+    else:
+        scheduler = SequentialLR(
+            optimizer,
+            schedulers=[
+                LinearLR(optimizer, start_factor=0.01, total_iters=warmup_cycles),
+                CosineAnnealingLR(optimizer, T_max=max(1, cycles - warmup_cycles), eta_min=1e-6),
+            ],
+            milestones=[warmup_cycles],
+        )
 
     # t_waits の正例率は実測 0.76%。そのままでは全て 0 と予測するのが最適解になる。
     # t_waits の正例率は実測 0.76%。重み無しでは「全て 0」と答えるのが最適解になる。
@@ -715,6 +720,8 @@ if __name__ == "__main__":
     ap.add_argument("--lambda-danger", type=float, default=0.3)
     ap.add_argument("--lambda-waits", type=float, default=1.0,
                     help="補助頭の重み。0 にすると方策のみで学習する (切り分け用)")
+    ap.add_argument("--no-warmup", action="store_true",
+                    help="学習率を --lr のまま固定する (warmup / cosine を無効化。切り分け用)")
     ap.add_argument("--max-steps", type=int, default=None,
                     help="この step 数で打ち切る。短い切り分け実験用 "
                          "(--max-samples はエポック数の逆算にしか使われない点に注意)")
@@ -762,6 +769,7 @@ if __name__ == "__main__":
         val_samples=args.val_samples,
         tag=args.tag,
         max_steps=args.max_steps,
+        no_warmup=args.no_warmup,
         lambda_value=args.lambda_value,
         lambda_tenpai=args.lambda_tenpai,
         lambda_danger=args.lambda_danger,
