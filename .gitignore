@@ -105,3 +105,5 @@ ehthumbs.db
 Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
+# 壊れた学習 (nn.SmoothL1Loss の不具合) の検証用に残した成果物
+broken_run_archive/
