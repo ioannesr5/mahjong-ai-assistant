@@ -26,6 +26,7 @@ usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import sys
@@ -53,6 +54,7 @@ from models import (
 from state_codec import unpack_state
 
 SL_RESUME_PATH = "sl_train_state.pth"
+SL_HISTORY_CSV = "sl_history.csv"
 
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
@@ -445,7 +447,7 @@ def train_supervised_multitask(
             "waits": float(loss_waits),
         }
         outputs = (masked_logits, target, value.squeeze(-1), value_true, tenpai, tenpai_true, waits, waits_true)
-        return total, parts, outputs
+        return total, parts, outputs, logits
 
     # ------------------------------------------------------------------
     # ステップ基準の学習ループ
@@ -501,7 +503,7 @@ def train_supervised_multitask(
         seen = 0
         with torch.no_grad():
             for batch in val_loader:
-                total, _, out = compute_losses(batch)
+                total, _, out, _ = compute_losses(batch)
                 running += float(total)
                 batches += 1
                 logits_m, target_v, value_v, value_t, tenpai_v, tenpai_t, waits_v, waits_t = out
@@ -524,6 +526,7 @@ def train_supervised_multitask(
     throughput_start = time.time()
     throughput_samples = 0
     samples_per_sec = 0.0
+    _last_logits = None
 
     for epoch in range(start_epoch, epochs):
         if stop:
@@ -532,7 +535,7 @@ def train_supervised_multitask(
         running, running_n = 0.0, 0
 
         for batch in pbar:
-            total, parts, _ = compute_losses(batch)
+            total, parts, _, _last_logits = compute_losses(batch)
             (total / accumulation_steps).backward()
             step += 1
             if step % accumulation_steps == 0:
@@ -556,6 +559,16 @@ def train_supervised_multitask(
                 if elapsed > 120:
                     throughput_start, throughput_samples = time.time(), 0
 
+            if step % (val_interval // 4) == 0:
+                # 【監視】policy_out には正規化層が無いので、ここだけが暴走しうる。
+                # 実際に step 68,000 で |logits| が 555 に達し、
+                # モデルが「自信を持って間違える」状態になっていた。
+                with torch.no_grad():
+                    logit_scale = float(_last_logits.abs().max()) if _last_logits is not None else 0.0
+                if logit_scale > 100.0:
+                    print(f"⚠️ [Diverging] step {step:,}: |logits|max={logit_scale:.0f} "
+                          "(健全なら 20 以下)。方策ヘッドが発散しています。")
+
             if step % val_interval == 0:
                 train_loss = running / max(1, running_n)
                 running, running_n = 0.0, 0
@@ -565,6 +578,27 @@ def train_supervised_multitask(
                 history["train_loss"].append(train_loss)
                 history["val_loss"].append(val_loss)
                 history["val_metrics"].append(summary)
+
+                # 【追加】改善したときだけ指標を保存していると、
+                # 「最良が最初の検証のまま止まっている」ときに途中経過が一切残らず、
+                # 何が起きているのか後から追えない。毎回 CSV に落とす。
+                new_file = not os.path.exists(SL_HISTORY_CSV)
+                with open(SL_HISTORY_CSV, "a", newline="", encoding="utf-8") as fh:
+                    writer = csv.writer(fh)
+                    if new_file:
+                        writer.writerow([
+                            "step", "epoch", "lr", "train_loss", "val_loss",
+                            "acc_discard", "acc_response", "acc_riichi", "top3",
+                            "value_mae", "tenpai_acc", "waits_f1", "samples_per_sec",
+                        ])
+                    writer.writerow([
+                        step, epoch + 1, f"{scheduler.get_last_lr()[0]:.3e}",
+                        f"{train_loss:.4f}", f"{val_loss:.4f}",
+                        f"{summary['acc_discard']:.4f}", f"{summary['acc_response']:.4f}",
+                        f"{summary['acc_riichi']:.4f}", f"{summary['top3']:.4f}",
+                        f"{summary['value_mae']:.4f}", f"{summary['tenpai_acc']:.4f}",
+                        f"{summary['waits_f1']:.4f}", f"{samples_per_sec:.0f}",
+                    ])
 
                 progress = step / max(1, total_steps)
                 print(
