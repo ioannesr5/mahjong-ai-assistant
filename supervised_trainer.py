@@ -556,6 +556,12 @@ def train_supervised_multitask(
     throughput_start = time.time()
     throughput_samples = 0
     samples_per_sec = 0.0
+    # 【必須の計器】勾配ノルム。健全な値は 1〜10。
+    # nn.SmoothL1Loss の不具合ではこれが 1e-4 まで潰れたが、Adam は勾配の大きさに
+    # 不変なので損失も進捗も「動いているように」見え続けた。
+    # この 1 列が無かったせいで発見が数日遅れている。絶対に消さないこと。
+    grad_norm = 0.0
+    tiny_grad_streak = 0
     _last_logits = None
 
     for epoch in range(start_epoch, epochs):
@@ -569,7 +575,20 @@ def train_supervised_multitask(
             (total / accumulation_steps).backward()
             step += 1
             if step % accumulation_steps == 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                )
+                if grad_norm < 1e-2:
+                    tiny_grad_streak += 1
+                    if tiny_grad_streak == 10:
+                        print(
+                            f"\n[Broken Backward] |grad| が {grad_norm:.2e} まで潰れています "
+                            "(健全なら 1〜10)。損失値は正しく見えても学習は無意味です。"
+                            " DirectML で使ってはいけない API を踏んでいないか "
+                            "README_REBUILD.md の一覧を確認してください。"
+                        )
+                else:
+                    tiny_grad_streak = 0
                 optimizer.step()
                 optimizer.zero_grad()
             running += float(total)
@@ -626,6 +645,7 @@ def train_supervised_multitask(
                             "step", "epoch", "lr", "train_loss", "val_loss",
                             "acc_discard", "acc_response", "acc_riichi", "top3",
                             "value_mae", "tenpai_acc", "waits_f1", "samples_per_sec",
+                            "grad_norm",
                         ])
                     writer.writerow([
                         step, epoch + 1, f"{scheduler.get_last_lr()[0]:.3e}",
@@ -634,6 +654,7 @@ def train_supervised_multitask(
                         f"{summary['acc_riichi']:.4f}", f"{summary['top3']:.4f}",
                         f"{summary['value_mae']:.4f}", f"{summary['tenpai_acc']:.4f}",
                         f"{summary['waits_f1']:.4f}", f"{samples_per_sec:.0f}",
+                        f"{grad_norm:.4f}",
                     ])
 
                 progress = step / max(1, total_steps)
