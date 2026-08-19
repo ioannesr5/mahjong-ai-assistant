@@ -87,3 +87,58 @@ def test_sampler_distribution_is_unbiased():
         counts[a] += 1
     empirical = counts / counts.sum()
     assert np.abs(empirical - target).max() < 0.01, f"{empirical} vs {target}"
+
+
+def _load_ppo_module():
+    """__main__ ブロックを実行せずに rl_ppo_trainer をモジュールとして読む"""
+    import types
+
+    with open("rl_ppo_trainer.py", encoding="utf-8") as fh:
+        src = fh.read().split('if __name__ == "__main__":')[0]
+    mod = types.ModuleType("rl")
+    mod.__dict__["__name__"] = "rl"
+    exec(compile(src, "rl_ppo_trainer.py", "exec"), mod.__dict__)
+    return mod
+
+
+def _trust_mask_for(policy_out_weight):
+    import actions as A
+
+    rl = _load_ppo_module()
+    net = rl.SmartMahjongMultiTaskNet(input_channels=256, num_blocks=1)
+    net.policy_out.weight.data = policy_out_weight
+    trainer = rl.PPOKLPenaltyTrainer.__new__(rl.PPOKLPenaltyTrainer)
+    trainer.device = torch.device("cpu")
+    trainer.sl_model = net
+    return trainer._build_kl_trust_mask(), A
+
+
+def test_kl_anchor_trusts_healthy_declaration_rows():
+    """
+    回帰テスト: 宣言系 (立直/ロン/ツモ/パス) を KL 錨定から無条件に外してはならない。
+
+    旧コードは 48..53 を固定で除外していた。理由は「旧データセットに reach/hora/pass
+    サンプルが無く SL 事前分布が死んでいるから」で、当時は正しかった。
+    データセット修正後もそのままだと、**最も崩れやすい宣言系に錨が無い** 状態で
+    PPO を回すことになり、和了しない / 鳴きすぎる方策へ簡単に崩れうる。
+    判定は固定リストではなく、実際の重みから行うこと。
+    """
+    torch.manual_seed(0)
+    healthy = torch.randn(54, 1024) * 0.05  # 全行が同程度のノルム
+    mask, A = _trust_mask_for(healthy)
+    assert mask.sum() == 54, "健全なベースラインでは全 54 次元を錨定に使うべき"
+    for action in A.DECLARATION_ACTIONS:
+        assert mask[action] == 1.0, A.ACTION_NAMES[action]
+
+
+def test_kl_anchor_still_excludes_dead_declaration_rows():
+    """死行が残っている場合は従来どおりその次元だけ除外されること"""
+    torch.manual_seed(0)
+    weight = torch.randn(54, 1024) * 0.05
+    import actions as A0
+
+    weight[A0.RON] *= 0.01  # ロン行だけ死んでいる状態を作る
+    mask, A = _trust_mask_for(weight)
+    assert mask[A.RON] == 0.0, "死行は錨定から外すべき"
+    assert mask[A.RIICHI] == 1.0, "健全な次元まで巻き添えで外してはいけない"
+    assert mask.sum() == 53

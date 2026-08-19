@@ -621,13 +621,35 @@ class PPOKLPenaltyTrainer:
         self.buffer = PPOBuffer(num_workers)
         self.hero_buffer = HeroReplayBuffer(max_size=10000)
 
-        # 【追加】KL 錨定を信頼できる次元だけに限定するマスク。
-        # 旧 SL データセットには reach / hora / pass サンプルが無いため、
-        # 48..53 の SL 事前分布はゼロ同然であり、KL はそこへ策略を引き戻してしまう
-        # (= 和了アクションを永久に殺す)。該当次元を除いた条件付き KL を用いる。
-        self.kl_trust_mask = torch.ones(A.N_ACTIONS, device=self.device)
+        # KL 錨定を「SL 事前分布が信頼できる次元」だけに限定するマスク。
+        #
+        # 【経緯】もともとは 48..53 (宣言系) を無条件で除外していた。旧データセットに
+        # reach / hora / pass サンプルが無く、その次元の SL 事前分布がゼロ同然だったため、
+        # KL がそこへ策略を引き戻して和了アクションを永久に殺していたからである。
+        #
+        # 【現在】データセットは修正済みで、宣言系の出力行も学習されている
+        # (gate_sl の死行チェックを通過する)。健全な次元まで除外し続けると、
+        # **最も崩れやすい宣言系に錨が無い** という逆の危険が生じる。
+        # そこで固定リストをやめ、凍結ベースラインの重みから毎回判定する。
+        # 判定基準は gate_sl と同じ「打牌行ノルム中央値の 50% 以上なら学習済み」。
+        self.kl_trust_mask = self._build_kl_trust_mask()
+
+    def _build_kl_trust_mask(self, min_ratio: float = 0.5):
+        mask = torch.ones(A.N_ACTIONS, device=self.device)
+        with torch.no_grad():
+            norms = self.sl_model.policy_out.weight.detach().float().cpu().norm(dim=1)
+        reference = float(norms[:34].median())
+        dead = []
         for i in A.DECLARATION_ACTIONS:
-            self.kl_trust_mask[i] = 0.0
+            if reference <= 0 or float(norms[i]) < reference * min_ratio:
+                mask[i] = 0.0
+                dead.append(A.ACTION_NAMES[i])
+        if dead:
+            print(f" -> [KL] SL 事前分布が死んでいる次元を錨定から除外しました: {dead}")
+            print("    (本来は SL をやり直すべき状態です。gate_sl を確認してください)")
+        else:
+            print(" -> [KL] 宣言系を含む全 54 次元で SL 事前分布を錨定に使います")
+        return mask
 
         # 診断用: 直近の更新における第0エポックの重要度比 (1.0 から離れていたら
         # サンプリング側と更新側で状態/モードが食い違っている)
@@ -778,7 +800,7 @@ class PPOKLPenaltyTrainer:
                 vf_loss2 = directml_safe_huber(v_clipped, mb_returns, 1.0, reduction="none")
                 value_loss = torch.max(vf_loss1, vf_loss2).mean()
 
-                # 信頼できる次元のみに条件付けた KL (48..53 は SL 事前分布が死んでいるため除外)
+                # 信頼できる次元のみに条件付けた KL (死行があればその次元だけ除外される)
                 trust = self.kl_trust_mask.unsqueeze(0) * mb_masks
                 sl_p_trusted = sl_probs * trust
                 new_p_trusted = new_probs * trust
