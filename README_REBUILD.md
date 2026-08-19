@@ -249,6 +249,25 @@ mkdir -p archive_broken && mv smart_mahjong_*.pth archive_broken/
 「DirectML の `Categorical` が非合法アクションを返す」級のバグを
 唯一検出できる指標なので、**絶対に消さないこと**。
 
+`sl_history.csv` の `grad_norm` も同じ理由で消してはいけない。
+健全な値は 1〜10。1e-2 を下回り続けたら backward が壊れている。
+
+### DirectML で使ってはいけない標準 API
+
+いずれも「前向きは正しいのに backward だけ壊れる / 非合法な結果を返す」ため、
+症状からは原因にたどり着けない。**必ず代替を使うこと**。
+
+| 使ってはいけない | 代替 | 症状 |
+|---|---|---|
+| `nn.SmoothL1Loss` / `F.smooth_l1_loss` | `models.directml_safe_huber` | 損失に含めるだけで**同じグラフ内の全勾配が 1/20000 に潰れる**。前向きの損失値は正しい。Adam は勾配の大きさに不変なので学習は進んでいるように見えるが、損失は単調増加する |
+| `torch.distributions.Categorical` | `models.directml_safe_masked_sample` | マスクで禁止したアクションを返す。PPO の重要度比が飽和する |
+| `F.one_hot` | `arange` との比較 (`target.unsqueeze(1) == classes`) | scatter が未対応でエラー |
+| `F.binary_cross_entropy_with_logits` | `models.directml_safe_bce_with_logits` | CPU にフォールバックして大幅に遅くなる |
+| `F.cross_entropy(..., label_smoothing=)` | `supervised_trainer.masked_cross_entropy` | 非合法クラスの -1e9 を拾って損失が 1.7e7 に爆発する |
+
+この表は `tests/test_losses.py` の AST 走査で機械的に守られている
+(`nn.SmoothL1Loss` を再導入するとテストが落ちる)。
+
 ---
 
 ## 4. ハードウェア占有量の調整
