@@ -710,6 +710,11 @@ if __name__ == "__main__":
     ap.add_argument("--patience", type=int, default=20,
                     help="この回数だけ検証で改善しなければ打ち切る (検証は --val-interval 毎)")
     ap.add_argument("--num-workers", type=int, default=6)
+    ap.add_argument("--lambda-value", type=float, default=0.5)
+    ap.add_argument("--lambda-tenpai", type=float, default=0.3)
+    ap.add_argument("--lambda-danger", type=float, default=0.3)
+    ap.add_argument("--lambda-waits", type=float, default=1.0,
+                    help="補助頭の重み。0 にすると方策のみで学習する (切り分け用)")
     ap.add_argument("--max-steps", type=int, default=None,
                     help="この step 数で打ち切る。短い切り分け実験用 "
                          "(--max-samples はエポック数の逆算にしか使われない点に注意)")
@@ -757,4 +762,8 @@ if __name__ == "__main__":
         val_samples=args.val_samples,
         tag=args.tag,
         max_steps=args.max_steps,
+        lambda_value=args.lambda_value,
+        lambda_tenpai=args.lambda_tenpai,
+        lambda_danger=args.lambda_danger,
+        lambda_waits=args.lambda_waits,
     )
