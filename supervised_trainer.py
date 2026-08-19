@@ -565,6 +565,9 @@ def train_supervised_multitask(
             if max_steps and step >= int(max_steps):
                 print(f"\n*** 打ち切り: max-steps {int(max_steps):,} に到達しました ***")
                 stop = True
+                # 【必須】stop はエポックループの先頭でしか見ていないので、
+                # ここで break しないと現在のエポック (41 万ステップ) を走り切ってしまう。
+                break
             if step % 50 == 0:
                 elapsed = time.time() - throughput_start
                 if elapsed > 0:
