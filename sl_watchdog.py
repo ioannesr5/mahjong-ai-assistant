@@ -1,0 +1,156 @@
+"""
+SL 学習の見張り番 (unattended な長時間学習のための自動再起動)
+
+【なぜ必要か】
+このプロジェクトの SL は 2.5 億サンプル = 60 時間規模で、その間に落ちうる:
+  * VRAM 不足 (実際に、並行して PPO を起動したせいで OOM で落ちた)
+  * DirectML の一時的な失敗
+  * OS の再起動やドライバのリセット
+supervised_trainer.py は検証のたびに sl_train_state.pth を原子的に保存するので、
+落ちても最大 val-interval ぶん (既定 2000 ステップ ≈ 18 分) しか失われない。
+落ちたことに人が気づくまでの時間のほうがずっと大きな損失になる。
+
+【安全側の設計】
+  * 目標ステップに達したら止める (無限に回さない)
+  * 再起動回数に上限を設ける。上限に達したら諦めて理由を残す
+    (同じ理由で何度も落ちるなら、再起動ではなく人が直すべき問題)
+  * 「進捗していない」場合も止める。再起動直後に毎回落ちるループを防ぐ
+  * 何が起きたかは必ず sl_watchdog.log に残す
+
+usage:
+    python sl_watchdog.py --target-step 100000
+    python sl_watchdog.py --target-step 413054 --max-restarts 10
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HISTORY = "sl_history.csv"
+STATE = "sl_train_state.pth"
+LOG = "sl_watchdog.log"
+PY = os.path.join(".venv", "Scripts", "python.exe")
+
+TRAIN_ARGS = [
+    "supervised_trainer.py", "--data", "data_v3",
+    "--batch-size", "512", "--accumulation-steps", "4", "--num-workers", "8",
+    "--val-interval", "2000", "--val-samples", "40000",
+    "--max-samples", "250000000", "--patience", "20", "--lr", "1e-4",
+]
+
+
+def log(msg: str) -> None:
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    print(line, flush=True)
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def current_step() -> int:
+    """履歴 CSV の最終行のステップ数。まだ 1 回も検証していなければ 0。"""
+    if not os.path.exists(HISTORY):
+        return 0
+    try:
+        with open(HISTORY, newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        return int(rows[-1]["step"]) if rows else 0
+    except (OSError, KeyError, ValueError, IndexError):
+        return 0
+
+
+def trainer_pids() -> list[int]:
+    """supervised_trainer を実行中のプロセス (worker は除く)。"""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
+             "Where-Object { $_.CommandLine -like '*supervised_trainer*' -and "
+             "$_.CommandLine -notlike '*spawn_main*' } | "
+             "Select-Object -ExpandProperty ProcessId"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return [int(x) for x in out.stdout.split() if x.strip().isdigit()]
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return []
+
+
+def start_trainer() -> None:
+    for name in ("sl_train.log", "sl_train.err"):
+        if os.path.exists(name):
+            os.replace(name, f"{name}.prev")
+    with open("sl_train.log", "w", encoding="utf-8") as out, \
+            open("sl_train.err", "w", encoding="utf-8") as err:
+        subprocess.Popen(
+            [PY, *TRAIN_ARGS], stdout=out, stderr=err,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+
+
+def tail_error(limit: int = 3) -> str:
+    if not os.path.exists("sl_train.err"):
+        return "(sl_train.err なし)"
+    with open("sl_train.err", encoding="utf-8", errors="replace") as fh:
+        lines = [ln.strip() for ln in fh.read().replace("\r", "\n").splitlines()
+                 if ln.strip() and not ln.startswith("Epoch [")]
+    return " | ".join(lines[-limit:]) if lines else "(エラー行なし)"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target-step", type=int, default=100_000,
+                    help="このステップに達したら見張りを終える")
+    ap.add_argument("--max-restarts", type=int, default=5,
+                    help="この回数を超えて落ちたら諦める (同じ理由で落ち続けるなら人が直すべき)")
+    ap.add_argument("--poll-seconds", type=int, default=120)
+    args = ap.parse_args()
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    log(f"見張り開始 目標 step={args.target_step:,} 再起動上限={args.max_restarts}")
+    restarts = 0
+    last_progress_step = current_step()
+    last_progress_time = time.time()
+
+    while True:
+        step = current_step()
+        if step > last_progress_step:
+            last_progress_step, last_progress_time = step, time.time()
+
+        if step >= args.target_step:
+            log(f"目標に到達しました (step={step:,})。見張りを終了します")
+            return 0
+
+        if not trainer_pids():
+            if restarts >= args.max_restarts:
+                log(f"再起動上限 {args.max_restarts} に達しました。停止します。"
+                    f" 直近のエラー: {tail_error()}")
+                return 1
+            if not os.path.exists(STATE):
+                log("再開用の状態ファイルが無いので、勝手に最初から始めません。停止します")
+                return 1
+            restarts += 1
+            log(f"学習プロセスが消えています (step={step:,})。"
+                f" 再起動 {restarts}/{args.max_restarts}。直近のエラー: {tail_error()}")
+            start_trainer()
+            time.sleep(60)  # 起動待ち
+            continue
+
+        # プロセスは居るのに全く進まない場合 (ハング) も止める
+        stalled_hours = (time.time() - last_progress_time) / 3600
+        if stalled_hours > 2.0:
+            log(f"{stalled_hours:.1f} 時間 step が進んでいません (step={step:,})。"
+                " ハングの可能性があるので見張りを終了します (プロセスは触りません)")
+            return 1
+
+        time.sleep(args.poll_seconds)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
