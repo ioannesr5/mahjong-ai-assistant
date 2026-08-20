@@ -606,7 +606,8 @@ class PPOBuffer:
 
 
 class PPOKLPenaltyTrainer:
-    def __init__(self, model, sl_model, device, num_workers, lr=1.5e-4, kl_beta=0.01, ppo_epochs=4):
+    def __init__(self, model, sl_model, device, num_workers, lr=1.5e-4, kl_beta=0.01,
+                 ppo_epochs=4, sil_coef=0.1, entropy_coef=0.01):
         self.device = device
         self.model = model.to(self.device)
         self.sl_model = sl_model.to(self.device)
@@ -615,6 +616,15 @@ class PPOKLPenaltyTrainer:
         self.kl_beta = kl_beta
         self.clip_eps = 0.2
         self.ppo_epochs = ppo_epochs
+        # SIL (自己模倣) と entropy ボーナスの係数。
+        # 【実測】既定 (sil=0.1, entropy=0.01, kl_beta=0.01) では、損失への寄与が
+        #   SIL +0.063 / KL +0.0035 と、模倣項が錨の 18 倍になる。
+        # しかも hero への収録条件が「絶対 return > 0.1」で、価値のベースラインと
+        # 比べていないため、学習初期は **運が良かっただけの手** を強く模倣する。
+        # 実測では 20 反復で鳳凰卓との打牌一致率が 0.747 -> 0.525、
+        # 立直率が人間の 1.9 倍まで暴走した。
+        self.sil_coef = sil_coef
+        self.entropy_coef = entropy_coef
         # 【修正】0.99 では p0 の 1 半荘 150+ ステップに対して 0.99^150 ≈ 0.22 まで減衰し、
         # 順位ボーナスが序盤にほとんど伝わらなかった。終局の順位が目的関数なので 1.0 に近づける。
         self.gamma = 1.0
@@ -838,7 +848,10 @@ class PPOKLPenaltyTrainer:
                         h_masked_logits = h_p_out + (1.0 - h_masks_t) * -1e9
                         sil_loss_val = F.cross_entropy(h_masked_logits, h_acts_t)
 
-                total_loss = policy_loss + 1.0 * value_loss - 0.01 * entropy + self.kl_beta * kl_div + aux_loss + 0.1 * sil_loss_val
+                total_loss = (policy_loss + 1.0 * value_loss
+                              - self.entropy_coef * entropy
+                              + self.kl_beta * kl_div + aux_loss
+                              + self.sil_coef * sil_loss_val)
 
                 self.optimizer.zero_grad()
                 total_loss.backward()
@@ -893,6 +906,9 @@ if __name__ == "__main__":
     ap.add_argument("--kl-beta", type=float, default=None,
                     help="指定するとフェーズ既定の KL 係数を上書きする (既定 0.01/0.03/0.05)")
     ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--sil-coef", type=float, default=0.1,
+                    help="自己模倣 (SIL) の係数。0 で無効。既定は KL 錨の 18 倍の強さになる")
+    ap.add_argument("--entropy-coef", type=float, default=0.01)
     ap.add_argument("--max-iterations", type=int, default=None,
                     help="このイテレーション数で打ち切る (スモークテスト用)")
     ap.add_argument("--rank-target", type=float, default=2.40)
@@ -1024,7 +1040,8 @@ if __name__ == "__main__":
 
     trainer = PPOKLPenaltyTrainer(
         model, sl_base_model, device, num_workers=NUM_WORKERS, lr=current_lr,
-        kl_beta=current_kl, ppo_epochs=cli.ppo_epochs
+        kl_beta=current_kl, ppo_epochs=cli.ppo_epochs,
+        sil_coef=cli.sil_coef, entropy_coef=cli.entropy_coef
     )
     # 【修正】サンプリングは常に eval モード (Dropout 無効・BN は移動平均) で行う
     trainer.model.eval()
@@ -1221,7 +1238,9 @@ if __name__ == "__main__":
             if trainer.last_loss_parts:
                 lp = trainer.last_loss_parts
                 print("   [Loss] " + "  ".join(f"{k}={v:+.4f}" for k, v in lp.items())
-                      + f"  (entropy 項 = {-0.01 * avg_entropy:+.4f})")
+                      + f"  (係数適用後 sil={trainer.sil_coef * lp['sil']:+.4f}"
+                        f" kl={trainer.kl_beta * lp['kl']:+.4f}"
+                        f" ent={-trainer.entropy_coef * avg_entropy:+.4f})")
             if abs(trainer.last_first_epoch_ratio - 1.0) > 0.02:
                 print(
                     f"⚠️ [Sanity] 第0エポックの重要度比が {trainer.last_first_epoch_ratio:.4f} です "
