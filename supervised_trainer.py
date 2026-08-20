@@ -71,6 +71,26 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def atomic_save(obj, path: str) -> None:
+    """
+    一時ファイルに書いてから rename する。
+
+    【なぜ必要か】sl_baseline_frozen.pth は検証のたびに上書きされる一方で、
+    benchmark_agreement / probe_policy_behavior / rl_ppo_trainer が同時に読みうる。
+    torch.save を直接使うと、書き込み途中のファイルを読まれて壊れる。
+    os.replace は同一ボリューム上で原子的なので、読み手は常に完全な旧版か新版を見る。
+    """
+    tmp = f"{path}.tmp"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def atomic_write_json(obj, path: str) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2)
+    os.replace(tmp, path)
+
 # ==========================================
 # 1. 動的データ拡張 (花色置換のみ)
 # ==========================================
@@ -687,23 +707,22 @@ def train_supervised_multitask(
                     best_val = val_loss
                     stall = 0
                     weights = model.state_dict()
-                    torch.save(weights, path_base)
+                    atomic_save(weights, path_base)
                     # 【重要】凍結ベースラインも毎回書く。
                     # 学習終了時にだけ書いていると、数日かかる学習を途中で止めた場合に
                     # このファイルが存在せず、後段のパイプラインが進めなくなる。
-                    torch.save(weights, path_frozen)
-                    with open(path_metrics, "w", encoding="utf-8") as fh:
-                        json.dump(
-                            {"step": step, "epoch": epoch + 1, "val_loss": val_loss, **summary},
-                            fh, indent=2,
-                        )
+                    atomic_save(weights, path_frozen)
+                    atomic_write_json(
+                        {"step": step, "epoch": epoch + 1, "val_loss": val_loss, **summary},
+                        path_metrics,
+                    )
                     print("   -> [Update] ベースポリシー + 凍結ベースラインを保存しました")
                 else:
                     stall += 1
                     print(f"   -> 改善なし ({stall}/{patience})")
 
                 # 再開用の学習状態 (最良かどうかに関わらず毎回上書きする)
-                torch.save(
+                atomic_save(
                     {
                         "step": step,
                         "epoch": epoch,
@@ -728,7 +747,7 @@ def train_supervised_multitask(
     # (以後の全実験の恒久的な比較基準。RL の rolling baseline とは別物)
     if os.path.exists(path_base):
         frozen = torch.load(path_base, map_location="cpu", weights_only=False)
-        torch.save(frozen, path_frozen)
+        atomic_save(frozen, path_frozen)
         print(f" -> [Info] 凍結ベースラインを保存しました: {path_frozen}")
 
     # 死行チェック: 立直/ロン/ツモの重みノルムが打牌行と同程度あるか
