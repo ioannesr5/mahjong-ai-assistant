@@ -912,7 +912,29 @@ if __name__ == "__main__":
     ap.add_argument("--max-iterations", type=int, default=None,
                     help="このイテレーション数で打ち切る (スモークテスト用)")
     ap.add_argument("--rank-target", type=float, default=2.40)
+    ap.add_argument("--eval-only", metavar="CKPT", default=None,
+                    help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
+                         " 500 反復待たずに強さを測るため")
+    ap.add_argument("--eval-only-hanchan", type=int, default=600)
     cli = ap.parse_args()
+
+    if cli.eval_only:
+        # 学習を一切行わない評価専用モード。
+        # 「人間との一致率」は PPO の目的関数ではない (PPO は順位 EV を最大化するために
+        # わざと人間から離れる)。強くなったかどうかは SL と直接対局させて測るしかない。
+        _dev = torch.device("cpu")
+        _a = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(_dev)
+        _b = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(_dev)
+        _a.load_state_dict(load_policy_state(cli.eval_only)[1])
+        _b.load_state_dict(load_policy_state("sl_baseline_frozen.pth")[1])
+        _a.eval()
+        _b.eval()
+        print(f"[Eval-only] {cli.eval_only}  vs  sl_baseline_frozen.pth")
+        _res = parallel_evaluate_against_sl(
+            _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=10)
+        print(f"[Eval-only] 結果: {_res}")
+        print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
+        raise SystemExit(0)
 
     NUM_WORKERS = cli.num_workers
     STEPS_PER_WORKER = cli.steps_per_worker
