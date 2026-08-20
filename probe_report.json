@@ -1,25 +1,25 @@
 {
   "checkpoint": "sl_baseline_frozen.pth",
-  "p0_steps": 1467,
+  "p0_steps": 14998,
   "available": {
-    "chi": 200,
-    "pon": 116,
-    "kan": 21,
-    "riichi": 42,
-    "ron": 14,
-    "tsumo": 8,
-    "pass": 358
+    "chi": 1933,
+    "pon": 1195,
+    "kan": 130,
+    "riichi": 423,
+    "ron": 156,
+    "tsumo": 111,
+    "pass": 3586
   },
   "taken": {
-    "chi": 14,
-    "pon": 31,
-    "kan": 12,
-    "riichi": 10,
-    "ron": 14,
-    "tsumo": 8,
-    "pass": 289
+    "chi": 222,
+    "pon": 380,
+    "kan": 54,
+    "riichi": 182,
+    "ron": 156,
+    "tsumo": 111,
+    "pass": 2646
   },
-  "call_rate": 0.16913946587537093,
+  "call_rate": 0.20135052179251076,
   "agari_rate": 1.0,
-  "riichi_opportunities": 42
+  "riichi_opportunities": 423
 }
