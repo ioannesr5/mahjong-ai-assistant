@@ -655,6 +655,7 @@ class PPOKLPenaltyTrainer:
         # 診断用: 直近の更新における第0エポックの重要度比 (1.0 から離れていたら
         # サンプリング側と更新側で状態/モードが食い違っている)
         self.last_first_epoch_ratio = float("nan")
+        self.last_loss_parts: dict[str, float] = {}
 
     def set_learning_rate(self, new_lr):
         for g in self.optimizer.param_groups:
@@ -736,6 +737,7 @@ class PPOKLPenaltyTrainer:
         classes = torch.arange(54, device=self.device).unsqueeze(0)
         one_hot_actions = (actions.unsqueeze(1) == classes).to(torch.float32)
 
+        total_parts = dict.fromkeys(("policy", "value", "kl", "sil", "aux"), 0.0)
         total_ppo_loss = 0.0
         total_entropy_val = 0.0
         batch_size = total_steps
@@ -845,9 +847,19 @@ class PPOKLPenaltyTrainer:
 
                 total_ppo_loss += total_loss.item()
                 total_entropy_val += entropy.item()
+                # 【必須の計器】総和しか見ていないと、どの項が学習を動かしているか分からない。
+                # SL では「損失値は正しいのに勾配が壊れている」不具合を、分項が無いせいで
+                # 数日見逃した。同じ轍を踏まないよう、PPO でも内訳を必ず残す。
+                total_parts["policy"] += float(policy_loss)
+                total_parts["value"] += float(value_loss)
+                total_parts["kl"] += float(kl_div)
+                total_parts["sil"] += float(sil_loss_val)
+                total_parts["aux"] += float(aux_loss)
                 num_updates += 1
 
         self.buffer.clear()
+        if num_updates > 0:
+            self.last_loss_parts = {k: v / num_updates for k, v in total_parts.items()}
         # 【修正】サンプリング (中央バッチ推論) は必ず eval モードで行う。
         # 以前は train() のままだったため 18 個の Dropout2d(p=0.30) が有効になり、
         # BatchNorm も 1~30 サンプルのミニバッチ統計を使っていた。
@@ -1206,6 +1218,10 @@ if __name__ == "__main__":
             print(
                 f"✅ Iter [{it:04d}] Phase {current_phase} | Loss: {ppo_loss:.4f} | R: {avg_reward:.4f} | Ent: {avg_entropy:.4f} | Win: {win_rate:.2%} | Deal-in: {deal_in_rate:.2%} | ΔShanten: +{mean_shanten_red:.2f} | ratio0: {trainer.last_first_epoch_ratio:.4f}"
             )
+            if trainer.last_loss_parts:
+                lp = trainer.last_loss_parts
+                print("   [Loss] " + "  ".join(f"{k}={v:+.4f}" for k, v in lp.items())
+                      + f"  (entropy 項 = {-0.01 * avg_entropy:+.4f})")
             if abs(trainer.last_first_epoch_ratio - 1.0) > 0.02:
                 print(
                     f"⚠️ [Sanity] 第0エポックの重要度比が {trainer.last_first_epoch_ratio:.4f} です "
