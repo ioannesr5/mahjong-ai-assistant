@@ -416,6 +416,34 @@ def sync_params(src_model, dst_model):
         dst_p.data.copy_(src_p.data)
 
 
+def _dispatch_batch(reqs, model, b_s2d, b_cvec, b_seqh, b_mask, device, parent_pipes):
+    """1 グループぶんを前向きし、結果を各 Worker の Pipe に返す。
+
+    対戦相手プールのために、hero (p0) と対戦相手で別モデルを走らせられるよう
+    バッチ処理を関数に切り出した。value / log_prob は p0 の遷移しか保存しないので
+    対戦相手側の値は使われないが、Pipe の形式を揃えるため同じキーで返す。
+    """
+    with torch.no_grad():
+        p_out, v_score, _, _, _ = model(b_s2d, b_cvec, b_seqh, rl_mode=True)
+        # 【重大な修正】torch.distributions.Categorical は DirectML 上で
+        # マスクした非合法アクションを返すことがある (log_prob が
+        # log(float32 eps) = -15.94 に張り付く)。その結果ロールアウトの
+        # 行動は方策からのサンプルではなくなり、PPO の重要度比は
+        # 第0エポックからクリップ上限に飽和していた。
+        actions, log_probs = directml_safe_masked_sample(p_out, b_mask)
+
+    actions_np = actions.cpu().numpy()
+    v_score_np = v_score.squeeze(-1).cpu().numpy()
+    log_probs_np = log_probs.cpu().numpy()
+
+    for idx, r in enumerate(reqs):
+        parent_pipes[r["worker_id"]].send({
+            "action": int(actions_np[idx]),
+            "value": float(v_score_np[idx]),
+            "log_prob": float(log_probs_np[idx]),
+        })
+
+
 def async_environment_worker(
     worker_id, request_queue, response_pipe, trajectory_queue, steps_to_collect, shared_phase,
     reward_config=None,
@@ -443,7 +471,10 @@ def async_environment_worker(
             "state_2d": state_dict["state_2d"].astype(np.float16),
             "cond_vec": state_dict["cond_vec"].astype(np.float16),
             "seq_hist": state_dict["seq_hist"].astype(np.int16),
-            "mask": mask.astype(np.int8)
+            "mask": mask.astype(np.int8),
+            # 【対戦相手プール】どのモデルで打たせるかを中央推論に伝える。
+            # p0 (学習対象) 以外の 3 席を凍結 SL に任せられるようにする。
+            "hero": current_player == 0,
         })
 
         response = response_pipe.recv()
@@ -607,7 +638,8 @@ class PPOBuffer:
 
 class PPOKLPenaltyTrainer:
     def __init__(self, model, sl_model, device, num_workers, lr=1.5e-4, kl_beta=0.01,
-                 ppo_epochs=4, sil_coef=0.1, entropy_coef=0.01):
+                 ppo_epochs=4, sil_coef=0.1, entropy_coef=0.01,
+                 gamma=1.0, gae_lambda=0.95):
         self.device = device
         self.model = model.to(self.device)
         self.sl_model = sl_model.to(self.device)
@@ -627,8 +659,17 @@ class PPOKLPenaltyTrainer:
         self.entropy_coef = entropy_coef
         # 【修正】0.99 では p0 の 1 半荘 150+ ステップに対して 0.99^150 ≈ 0.22 まで減衰し、
         # 順位ボーナスが序盤にほとんど伝わらなかった。終局の順位が目的関数なので 1.0 に近づける。
-        self.gamma = 1.0
-        self.gae_lambda = 0.95
+        #
+        # 【ただし 1.0 には代償がある】gamma=1.0 は GRP 報酬が
+        # 「終局順位点 - 開始局面 EV」に telescope する前提そのものだが、
+        # 同時に 1 半荘ぶんの牌運をすべて 1 手の advantage に載せてしまう。
+        # 実測: explained_var の上限は約 0.3、価値頭だけ訓練すると過学習して逆に下がる
+        # (+0.272 -> +0.099)。回報がほぼ予測不能ということは advantage の大半が牌運で、
+        # 方策勾配は雑音になる。gamma を下げるのは信用割当の射程を縮めて
+        # 分散を減らす操作 —— ただし目的関数が「最終順位の最大化」から
+        # ずれる (バイアスと分散の交換) ので、既定は 1.0 のまま変えない。
+        self.gamma = gamma
+        self.gae_lambda = gae_lambda
         self.buffer = PPOBuffer(num_workers)
         self.hero_buffer = HeroReplayBuffer(max_size=10000)
 
@@ -644,6 +685,22 @@ class PPOKLPenaltyTrainer:
         # そこで固定リストをやめ、凍結ベースラインの重みから毎回判定する。
         # 判定基準は gate_sl と同じ「打牌行ノルム中央値の 50% 以上なら学習済み」。
         self.kl_trust_mask = self._build_kl_trust_mask()
+
+        # 診断用: 直近の更新における第0エポックの重要度比 (1.0 から離れていたら
+        # サンプリング側と更新側で状態/モードが食い違っている)
+        # 【修正】これらの初期化は元々 _build_kl_trust_mask の return の後ろに
+        # 置かれており、一度も実行されない死コードだった。update_from_buffer が
+        # 同名の属性を代入するため今まで表面化しなかったが、初回更新より前に
+        # 読むと AttributeError になる (value_only がまさにそれで落ちた)。
+        self.last_first_epoch_ratio = float("nan")
+        self.last_loss_parts: dict[str, float] = {}
+        # 【価値ウォームアップ】True の間は方策を一切動かさず、価値頭と補助頭だけ学習する。
+        # SL の value 頭は「0.5*局収支 + 0.5*順位点」という別目標の絶対量で学んでおり、
+        # PPO の GRP 回報 (中心化された相対量) を最初は説明できない。
+        # 実測: explained_var は自己対局で 0.092、対戦相手プールでは 0.050 まで落ちる。
+        # V が回報を説明できないと advantage は回報そのもの (= 大半が牌運) の雑音になり、
+        # 方策勾配は良い初期化から雑音でランダムウォークするだけになる。
+        self.value_only = False
 
     def _build_kl_trust_mask(self, min_ratio: float = 0.5):
         mask = torch.ones(A.N_ACTIONS, device=self.device)
@@ -661,11 +718,6 @@ class PPOKLPenaltyTrainer:
         else:
             print(" -> [KL] 宣言系を含む全 54 次元で SL 事前分布を錨定に使います")
         return mask
-
-        # 診断用: 直近の更新における第0エポックの重要度比 (1.0 から離れていたら
-        # サンプリング側と更新側で状態/モードが食い違っている)
-        self.last_first_epoch_ratio = float("nan")
-        self.last_loss_parts: dict[str, float] = {}
 
     def set_learning_rate(self, new_lr):
         for g in self.optimizer.param_groups:
@@ -739,6 +791,21 @@ class PPOKLPenaltyTrainer:
         advantages = torch.tensor(all_advantages, dtype=torch.float32, device=self.device)
         returns = torch.tensor(all_returns, dtype=torch.float32, device=self.device)
         old_values_tensor = torch.tensor(all_old_values, dtype=torch.float32, device=self.device)
+
+        # 【計器】explained variance = 1 - Var(returns - V) / Var(returns)。
+        # 価値関数が回帰目標をどれだけ説明できているかの標準診断。
+        # 1.0 に近ければ advantage はほぼ純粋な行動由来、0 付近なら V は役に立っておらず
+        # advantage は回報そのもの (= 麻雀では大半が牌運) のノイズになる。負なら平均より悪い。
+        # SL の value 頭は「0.5*局収支 + 0.5*順位点」という別目標で学んだ絶対量なので、
+        # GRP の中心化された回報に対して初期値がどれだけズレているかをここで実測する。
+        _ret_np = np.asarray(all_returns, dtype=np.float64)
+        _val_np = np.asarray(all_old_values, dtype=np.float64)
+        _ret_var = float(_ret_np.var())
+        self.last_explained_var = (
+            1.0 - float((_ret_np - _val_np).var()) / _ret_var if _ret_var > 1e-12 else float("nan"))
+        self.last_return_std = float(np.sqrt(_ret_var))
+        self.last_value_mean = float(_val_np.mean())
+        self.last_return_mean = float(_ret_np.mean())
 
         adv_mean = advantages.mean()
         adv_std = torch.sqrt(torch.mean((advantages - adv_mean) ** 2) + 1e-8)
@@ -848,10 +915,20 @@ class PPOKLPenaltyTrainer:
                         h_masked_logits = h_p_out + (1.0 - h_masks_t) * -1e9
                         sil_loss_val = F.cross_entropy(h_masked_logits, h_acts_t)
 
-                total_loss = (policy_loss + 1.0 * value_loss
-                              - self.entropy_coef * entropy
-                              + self.kl_beta * kl_div + aux_loss
-                              + self.sil_coef * sil_loss_val)
+                if self.value_only:
+                    # 方策を「動かす」項 (policy / entropy / sil) を外す。
+                    # 【重要】KL 錨だけは残す。価値頭と方策頭は主幹を共有しているので、
+                    # 損失項を外しただけでは方策は凍結されない —— 価値損失の勾配が
+                    # 主幹を書き換え、方策出力もろとも動いてしまう。
+                    # 実測 (KL も外した初版): 熵 0.917 -> 0.968、kl 0.155 -> 0.251 と
+                    # 錨のある走行より速く暴れた。ウォームアップのつもりが
+                    # 「無拘束の主幹ドリフト」になっていた。
+                    total_loss = 1.0 * value_loss + aux_loss + self.kl_beta * kl_div
+                else:
+                    total_loss = (policy_loss + 1.0 * value_loss
+                                  - self.entropy_coef * entropy
+                                  + self.kl_beta * kl_div + aux_loss
+                                  + self.sil_coef * sil_loss_val)
 
                 self.optimizer.zero_grad()
                 total_loss.backward()
@@ -912,6 +989,27 @@ if __name__ == "__main__":
     ap.add_argument("--max-iterations", type=int, default=None,
                     help="このイテレーション数で打ち切る (スモークテスト用)")
     ap.add_argument("--rank-target", type=float, default=2.40)
+    # 補助シェーピングの強さを実験ごとに変えられるようにする (既定 1.0 = reward.py の値)。
+    # 自己対局では 4 席とも同じ方策なので GRP 報酬の期待値は構造的に 0 になる。
+    # 一方 shanten/ukeire は「鳴けば必ず貰える」ほぼ決定的な信号なので、
+    # 実効的な勾配がシェーピングに乗っ取られていないかを 0 にして確かめる必要がある。
+    # 【対戦相手プール】自己対局では四席とも同一方策なので平均順位は構造的に 2.50 で
+    # 固定され、「強くなった」という信号が内部に存在しない。sl にすると p0 以外の
+    # 3 席を凍結 SL に任せ、評価と同じ土俵で勾配が立つようにする。
+    # 【GAE】gamma=1.0 は GRP 報酬が「終局順位点 - 開始局面 EV」に telescope する前提だが、
+    # 同時に 1 半荘ぶんの牌運を 1 手の advantage に載せる。実測 explained_var の上限は約 0.3。
+    ap.add_argument("--gamma", type=float, default=1.0,
+                    help="割引率。1.0 未満は信用割当の射程を縮めて分散を下げるが目的関数がずれる")
+    ap.add_argument("--gae-lambda", type=float, default=0.95,
+                    help="GAE の lambda。下げると V に頼る分バイアスが増える")
+    ap.add_argument("--value-warmup", type=int, default=0,
+                    help="最初の N イテレーションは価値頭と補助頭だけを学習し、方策を凍結する")
+    ap.add_argument("--opponent", choices=["self", "sl"], default="self",
+                    help="ロールアウト時の p0 以外の席。self=現方策 (従来), sl=凍結SLベースライン")
+    ap.add_argument("--shanten-scale", type=float, default=1.0,
+                    help="向聴シェーピングの倍率。0 で無効")
+    ap.add_argument("--ukeire-scale", type=float, default=1.0,
+                    help="受入れシェーピングの倍率。0 で無効")
     ap.add_argument("--eval-only", metavar="CKPT", default=None,
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
@@ -951,11 +1049,26 @@ if __name__ == "__main__":
     PHASE2_WIN_RATE_MIN = 0.05  # 流局聴牌罰符だけで昇格するのを防ぐ
     EVAL_INTERVAL = cli.eval_interval
     EVAL_HANCHAN = cli.eval_hanchan
+    OPPONENT_MODE = cli.opponent
+    VALUE_WARMUP = cli.value_warmup
+    if VALUE_WARMUP:
+        print(f" -> [Warmup] 最初の {VALUE_WARMUP} イテレーションは価値頭のみ学習します "
+              "(方策は凍結。explained_var が上がるのを待つ)")
+    if OPPONENT_MODE != "self":
+        print(f" -> [Opponent] ロールアウトの p0 以外の席: {OPPONENT_MODE} "
+              "(自己対局では平均順位が構造的に 2.50 で固定されるため)")
     print(f" -> [Config] workers={NUM_WORKERS} steps/worker={STEPS_PER_WORKER} "
           f"ppo_epochs={cli.ppo_epochs} eval={EVAL_HANCHAN} 半荘/{EVAL_INTERVAL} iter"
           + (f" max_iter={cli.max_iterations}" if cli.max_iterations else ""))
 
     reward_config = RewardConfig()
+    if cli.shanten_scale != 1.0 or cli.ukeire_scale != 1.0:
+        reward_config.shanten_weight = {
+            k: v * cli.shanten_scale for k, v in reward_config.shanten_weight.items()}
+        reward_config.ukeire_weight = {
+            k: v * cli.ukeire_scale for k, v in reward_config.ukeire_weight.items()}
+        print(f" -> [Reward] シェーピング倍率を上書き: shanten x{cli.shanten_scale} "
+              f"ukeire x{cli.ukeire_scale}")
     if reward_config.mode == "grp" and not os.path.exists(GRP_WEIGHTS_PATH):
         raise SystemExit(
             f"順位予測器 {GRP_WEIGHTS_PATH} が見つかりません。\n"
@@ -1063,8 +1176,13 @@ if __name__ == "__main__":
     trainer = PPOKLPenaltyTrainer(
         model, sl_base_model, device, num_workers=NUM_WORKERS, lr=current_lr,
         kl_beta=current_kl, ppo_epochs=cli.ppo_epochs,
-        sil_coef=cli.sil_coef, entropy_coef=cli.entropy_coef
+        sil_coef=cli.sil_coef, entropy_coef=cli.entropy_coef,
+        gamma=cli.gamma, gae_lambda=cli.gae_lambda
     )
+    if cli.gamma != 1.0 or cli.gae_lambda != 0.95:
+        print(f" -> [GAE] gamma={cli.gamma} lambda={cli.gae_lambda} "
+              "(gamma<1 は信用割当の射程を縮めて分散を下げるが、"
+              "目的関数が「最終順位の最大化」からずれる)")
     # 【修正】サンプリングは常に eval モード (Dropout 無効・BN は移動平均) で行う
     trainer.model.eval()
     ckpt_manager = CheckpointManager(max_keep=3)
@@ -1200,36 +1318,36 @@ if __name__ == "__main__":
                     pass
 
                 if requests:
-                    # バッチの結合
-                    b_s2d = torch.tensor(np.array([r["state_2d"] for r in requests]), dtype=torch.float32, device=device)
-                    b_cvec = torch.tensor(np.array([r["cond_vec"] for r in requests]), dtype=torch.float32, device=device)
-                    b_seqh = torch.tensor(np.array([r["seq_hist"] for r in requests]), dtype=torch.int64, device=device)
-                    b_mask = torch.tensor(np.array([r["mask"] for r in requests]), dtype=torch.float32, device=device)
-
-                    # GPUフォワードパス
-                    with torch.no_grad():
-                        p_out, v_score, _, _, _ = trainer.model(b_s2d, b_cvec, b_seqh, rl_mode=True)
-                        # 【重大な修正】torch.distributions.Categorical は DirectML 上で
-                        # マスクした非合法アクションを返すことがある (log_prob が
-                        # log(float32 eps) = -15.94 に張り付く)。その結果ロールアウトの
-                        # 行動は方策からのサンプルではなくなり、PPO の重要度比は
-                        # 第0エポックからクリップ上限に飽和していた。
-                        actions, log_probs = directml_safe_masked_sample(p_out, b_mask)
-
-                    actions_np = actions.cpu().numpy()
-                    v_score_np = v_score.squeeze(-1).cpu().numpy()
-                    log_probs_np = log_probs.cpu().numpy()
-
-                    # Pipe経由で結果を対応するWorkerに正確に分配
-                    for idx, r in enumerate(requests):
-                        w_id = r["worker_id"]
-                        parent_pipes[w_id].send({
-                            "action": int(actions_np[idx]),
-                            "value": float(v_score_np[idx]),
-                            "log_prob": float(log_probs_np[idx])
-                        })
+                    # 【対戦相手プール】OPPONENT_MODE == "sl" のときは p0 以外の席を
+                    # 凍結 SL ベースラインに打たせる。
+                    # 四席とも同一方策だと平均順位は構造的に 2.50 で固定され、
+                    # 「強くなった」という測定可能な信号が自己対局の内部に存在しない。
+                    # 実測: kl 終値が 0.044→0.885 と大きくなるほど対 SL 評価は
+                    # 2.57→3.20 と単調に悪化した (5 組の単変数対照)。
+                    # 勾配は雑音ではなく一貫していたが、その一貫した方向は
+                    # 「自分自身の現在の弱点を突く」方向であって強さではなかった。
+                    req_groups = ([(requests, trainer.model)] if OPPONENT_MODE == "self" else
+                                  [(g, m) for g, m in
+                                   (([r for r in requests if r["hero"]], trainer.model),
+                                    ([r for r in requests if not r["hero"]], sl_base_model)) if g])
+                    for grp_reqs, grp_model in req_groups:
+                        b_s2d = torch.tensor(np.array([r["state_2d"] for r in grp_reqs]), dtype=torch.float32, device=device)
+                        b_cvec = torch.tensor(np.array([r["cond_vec"] for r in grp_reqs]), dtype=torch.float32, device=device)
+                        b_seqh = torch.tensor(np.array([r["seq_hist"] for r in grp_reqs]), dtype=torch.int64, device=device)
+                        b_mask = torch.tensor(np.array([r["mask"] for r in grp_reqs]), dtype=torch.float32, device=device)
+                        _dispatch_batch(grp_reqs, grp_model, b_s2d, b_cvec, b_seqh, b_mask,
+                                        device, parent_pipes)
+                    requests = []
 
             rollout_pbar.close()
+
+            # 【価値ウォームアップ】最初の N 回は方策を凍結して V だけ追いつかせる。
+            was_value_only = trainer.value_only
+            trainer.value_only = it <= VALUE_WARMUP
+            if was_value_only and not trainer.value_only:
+                print()
+                print(f" -> [Warmup] 価値ウォームアップ {VALUE_WARMUP} イテレーションを終了。"
+                      "方策の更新を開始します。")
 
             update_pbar = tqdm(total=trainer.ppo_epochs, desc=f"Iter [{it}] Phase {current_phase} Optim  ", leave=False)
             ppo_loss, avg_entropy = trainer.update_from_buffer(current_phase, mini_batch_size=512)
@@ -1263,6 +1381,10 @@ if __name__ == "__main__":
                       + f"  (係数適用後 sil={trainer.sil_coef * lp['sil']:+.4f}"
                         f" kl={trainer.kl_beta * lp['kl']:+.4f}"
                         f" ent={-trainer.entropy_coef * avg_entropy:+.4f})")
+            if getattr(trainer, "last_explained_var", None) is not None:
+                print(f"   [Value] explained_var={trainer.last_explained_var:+.3f}  "
+                      f"return: mean={trainer.last_return_mean:+.4f} std={trainer.last_return_std:.4f}  "
+                      f"V(mean)={trainer.last_value_mean:+.4f}")
             if abs(trainer.last_first_epoch_ratio - 1.0) > 0.02:
                 print(
                     f"⚠️ [Sanity] 第0エポックの重要度比が {trainer.last_first_epoch_ratio:.4f} です "
