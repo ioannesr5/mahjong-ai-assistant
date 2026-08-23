@@ -122,7 +122,12 @@ def start_trainer() -> None:
     with open("sl_train.log", "w", encoding="utf-8") as out, \
             open("sl_train.err", "w", encoding="utf-8") as err:
         subprocess.Popen(
-            [PY, *TRAIN_ARGS], stdout=out, stderr=err,
+            # -u = 出力をバッファしない。
+            # stdout がファイルなので Python は既定でブロックバッファする。
+            # 落ちるのが必ず検証の境界なのに、検証の print がバッファに残ったまま
+            # 消えるため、「検証の中で落ちた」のか「その直後の
+            # atomic_save (687MB) で落ちた」のかが切り分けられなかった。
+            [PY, "-u", *TRAIN_ARGS], stdout=out, stderr=err,
             # DETACHED_PROCESS 単体でよい。CREATE_NO_WINDOW と併用してはいけない ——
             # どちらもコンソール生成のフラグで、Windows では排他的。
             # 併用すると CreateProcess が失敗して、学習が起動した直後に消える。
@@ -189,8 +194,19 @@ def main() -> int:
             time.sleep(60)  # 起動待ち
             continue
 
-        # プロセスは居るのに全く進まない場合 (ハング) も止める
-        stalled_hours = (time.time() - last_progress_time) / 3600
+        # プロセスは居るのに全く進まない場合 (ハング) も止める。
+        #
+        # 【修正 2026-08-23】step の比較だけでは駄目。重みを step 102,000 に
+        # 差し戻したので、履歴 CSV は 105,000 の次に 103,000 が来る (非単調)。
+        # 「前より大きいか」だけを見ていると 106,000 に届くまで前進と認識できず、
+        # 健全に走っている学習を「ハング」と誤判定して見張りを畳んでしまう。
+        # チェックポイントの更新時刻のほうが「最後に前進した時刻」の直接的な
+        # 証拠なので、両者の新しいほうを使う。
+        try:
+            ckpt_mtime = os.path.getmtime(STATE) if os.path.exists(STATE) else 0.0
+        except OSError:
+            ckpt_mtime = 0.0
+        stalled_hours = (time.time() - max(last_progress_time, ckpt_mtime)) / 3600
         if stalled_hours > 2.0:
             log(f"{stalled_hours:.1f} 時間 step が進んでいません (step={step:,})。"
                 " ハングの可能性があるので見張りを終了します (プロセスは触りません)")
