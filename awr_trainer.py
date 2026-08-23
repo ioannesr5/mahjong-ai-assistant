@@ -110,6 +110,20 @@ def rewards_from_batch(batch, mix: float, device) -> torch.Tensor:
     mix=1.0 なら局収支のみ。局のほうが半荘より跨りが短いぶん信用分配が締まるが、
     そのぶん「今の局を捨てて次に賭ける」ような判断は評価できなくなる。
     探針は 0.5/0.5 (SL の value 目標と同配合) で測っている。
+
+    【重要 — mix と beta は独立ではない】
+    実効サンプル数は ESS/N = exp(-(sigma/beta)^2) で、sigma/beta だけで決まる。
+    mix を変えると R の構成が変わるので sigma が変わり、beta を据え置いても
+    実効サンプル数が動く。偽データでの実測 (beta=1.2 固定):
+
+        mix=1.0 (局収支のみ)  ESS 0.94    <- 局収支は振れ幅が小さい
+        mix=0.5 (既定)        ESS 0.87
+        mix=0.0 (順位点のみ)  ESS 0.69    <- 順位点は -1.8..+1.2 で振れ幅が大きい
+
+    つまり **mix と beta を独立な軸として掃引すると結論を取り違える**。
+    片方を変えたら、diagnose が出す sigma から beta を計算し直すこと
+    (beta_for_target_ess を使う)。比べるべきは「同じ beta」ではなく
+    「同じ実効サンプル数」の条件どうしである。
     """
     score = batch["target_value"].to(device).float()
     final = batch["target_value_final"].to(device).float()
@@ -303,7 +317,8 @@ def main() -> int:
     ap.add_argument("--beta", type=float, default=1.2,
                     help="AWR の温度。sd~1.0 なら 1.2 で実効サンプル約 50%%")
     ap.add_argument("--reward-mix", type=float, default=0.5,
-                    help="R = mix*局収支 + (1-mix)*順位点")
+                    help="R = mix*局収支 + (1-mix)*順位点。"
+                         "**beta と独立ではない** — 下の注意を読むこと")
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--accumulation-steps", type=int, default=4)
     ap.add_argument("--lr", type=float, default=2e-5,
