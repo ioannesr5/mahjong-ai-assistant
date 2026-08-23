@@ -115,13 +115,39 @@ def trainer_pids() -> list[int] | None:
         return None
 
 
+#: 直近に起動した学習プロセス。終了コードを読むためだけに保持する。
+_last_proc: subprocess.Popen | None = None
+
+
+def exit_code_note() -> str:
+    """前回の学習プロセスがどう終わったかを人間に読める形で返す。
+
+    【なぜ必要か】本日 13 回落ちているが、Python の traceback も、
+    Windows エラー報告 (WER) も、ドライバの TDR も、どこにも何も出ない。
+    残っていない以上、終了コードそのものを見るしかない。
+      0          : 正常終了したことになっている (= 誰かが正常に止めた)
+      1          : Python が例外で終わった
+      0xC0000005 : アクセス違反 (ネイティブ側の異常。DirectML が怪しい)
+      0xC000013A : Ctrl+C 相当
+      それ以外   : TerminateProcess で外から殺された可能性
+    """
+    if _last_proc is None:
+        return "(まだ起動していない)"
+    rc = _last_proc.poll()
+    if rc is None:
+        return "(まだ生きている?)"
+    # Windows の終了コードは符号なし 32bit で見ないと意味が読めない
+    return f"終了コード {rc} (0x{rc & 0xFFFFFFFF:08X})"
+
+
 def start_trainer() -> None:
+    global _last_proc
     for name in ("sl_train.log", "sl_train.err"):
         if os.path.exists(name):
             os.replace(name, f"{name}.prev")
     with open("sl_train.log", "w", encoding="utf-8") as out, \
             open("sl_train.err", "w", encoding="utf-8") as err:
-        subprocess.Popen(
+        _last_proc = subprocess.Popen(
             # -u = 出力をバッファしない。
             # stdout がファイルなので Python は既定でブロックバッファする。
             # 落ちるのが必ず検証の境界なのに、検証の print がバッファに残ったまま
@@ -189,7 +215,8 @@ def main() -> int:
                 return 1
             restarts += 1
             log(f"学習プロセスが消えています (step={step:,})。"
-                f" 再起動 {restarts}/{args.max_restarts}。直近のエラー: {tail_error()}")
+                f" 再起動 {restarts}/{args.max_restarts}。"
+                f" 前回: {exit_code_note()}。直近のエラー: {tail_error()}")
             start_trainer()
             time.sleep(60)  # 起動待ち
             continue
