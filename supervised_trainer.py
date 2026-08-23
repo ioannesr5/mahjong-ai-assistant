@@ -39,7 +39,7 @@ import torch
 import torch.nn.functional as F
 import torch_directml
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, LinearLR, SequentialLR
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 
 import actions as A
@@ -255,6 +255,59 @@ class MahjongSupervisedDataset(Dataset):
         }
 
 
+class ResumableRandomSampler(Sampler[int]):
+    """再開しても続きから読むシャッフル。
+
+    【なぜ必要か — 2026-08-23 に実害が出た】
+    以前は DataLoader(shuffle=True) を使っていた。この場合の順列は
+    torch のグローバル RNG から引かれるが、この学習器は起動時に
+    torch.manual_seed(20260818) で固定シードを設定している。つまり
+
+        「プロセスを起動し直すと、毎回まったく同じ順列が、毎回先頭から始まる」
+
+    再開は step とモデルだけを復元し、データの読み位置は復元しない。
+    そのため落ちて再起動するたびに **同じ先頭部分を何度も学習し直していた**。
+    実測: step 102,000 -> 104,000 の区間で 7 回再起動した結果
+        train_loss 1.0665 -> 0.9893 -> 0.8746 (先頭部分を暗記した)
+        val_loss   1.0500 -> 1.0612 -> 1.1152 (汎化は悪化した)
+    step カウンタだけは進むので、ログ上は前進しているように見える。
+    落ちる頻度が低いうちは順列の奥まで進めるので目立たなかったが、
+    短い間隔で落ち続けると先頭だけを繰り返す状態に陥る。
+
+    【設計】
+      * 順列は (seed, epoch) だけで決まる。プロセスを跨いでも再現する
+      * skip で消費済みの先頭を飛ばす。これで「続きから」が成立する
+      * epoch ごとに順列は変わる (SeedSequence に epoch を混ぜている)
+
+    メモリについて: torch の RandomSampler は
+    `yield from torch.randperm(n).tolist()` で、1 億要素の Python list
+    (約 4GB) を作る。ここでは int32 の numpy 配列 (約 420MB) のまま
+    1 要素ずつ返すので、むしろ軽い。
+    """
+
+    def __init__(self, n: int, seed: int, epoch: int = 0, skip: int = 0):
+        self.n = int(n)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.skip = int(skip)
+
+    def set_position(self, epoch: int, skip: int = 0) -> None:
+        """次の __iter__ が使う順列 (epoch) と開始位置 (skip) を決める。"""
+        self.epoch = int(epoch)
+        self.skip = max(0, min(int(skip), self.n))
+
+    def __iter__(self):
+        # int64 の permutation を作ってから astype すると一瞬 1.2GB 使うので、
+        # 最初から int32 の配列を shuffle する。
+        perm = np.arange(self.n, dtype=np.int32)
+        np.random.default_rng([self.seed, self.epoch]).shuffle(perm)
+        for idx in perm[self.skip:]:
+            yield int(idx)
+
+    def __len__(self) -> int:
+        return max(0, self.n - self.skip)
+
+
 # ==========================================
 # 3. 指標
 # ==========================================
@@ -415,13 +468,30 @@ def train_supervised_multitask(
     print(f"  feature_version={train_ds.attrs.get('feature_version')} "
           f"builder={str(train_ds.attrs.get('builder_git_hash'))[:8]}")
 
+    # shuffle=True ではなく ResumableRandomSampler を使う。理由はその docstring。
+    # (要約: 固定シード + 再開のたびに順列の先頭から、で同じデータを繰り返していた)
+    train_sampler = ResumableRandomSampler(len(train_ds), seed=seed)
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
+        train_ds, batch_size=batch_size, sampler=train_sampler, num_workers=num_workers,
         pin_memory=True, persistent_workers=num_workers > 0, drop_last=True,
     )
+    # 【修正】検証は num_workers=0 (メインプロセスで読む) にする。
+    #
+    # 2026-08-23、step 100,000 からの再開で 7 回クラッシュした。真因は
+    #   RuntimeError: Couldn't open shared event: <torch_..._event>, error code: <2>
+    #   (= ERROR_FILE_NOT_FOUND。worker の名前付き共有オブジェクトを親が開けない)
+    # メモリでもディスクでもない (空き 9GB / ページファイル 36GB 中 147MB /
+    # ディスク 716GB 空き)。Windows の名前付きオブジェクト周りの問題。
+    #
+    # ここが効く理由: 両方の loader が persistent_workers=True なので
+    # worker は合計 8 個常駐し、しかも **検証用の 4 個は 2,000 ステップのあいだ
+    # 遊んでから叩き起こされる**。長時間アイドルした名前付きイベントを
+    # 再取得する場面がまさにこのエラーの典型で、実際クラッシュは検証直後に起きた。
+    #
+    # 代償は小さい: 検証は 40,000 サンプルを 2,000 ステップに 1 回だけ。
     val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=True, persistent_workers=num_workers > 0,
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=0,
+        pin_memory=True,
     )
 
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, dropout_p=0.30).to(device)
@@ -594,6 +664,17 @@ def train_supervised_multitask(
     for epoch in range(start_epoch, epochs):
         if stop:
             break
+        # この epoch で既に消費したバッチ数だけ順列の先頭を飛ばす。
+        # step はバッチ数の通し番号なので、epoch 内の位置は引き算で出る。
+        # (チェックポイントの形式を変えずに済むので、既存の
+        #  sl_train_state.pth からそのまま再開できる)
+        # 正常に epoch を走り切った場合は step == epoch * steps_per_epoch
+        # なので、2 周目以降は skip=0 になる。
+        skip_batches = max(0, step - epoch * steps_per_epoch)
+        train_sampler.set_position(epoch, skip_batches * batch_size)
+        if skip_batches:
+            print(f" -> [Resume] epoch {epoch + 1} の先頭 {skip_batches:,} バッチ "
+                  f"({skip_batches * batch_size:,} サンプル) を飛ばします")
         pbar = tqdm(train_loader, desc=f"Epoch [{epoch + 1}/{epochs}]", leave=False)
         running, running_n = 0.0, 0
 

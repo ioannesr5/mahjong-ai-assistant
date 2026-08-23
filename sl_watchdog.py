@@ -39,8 +39,23 @@ PY = os.path.join(".venv", "Scripts", "python.exe")
 
 TRAIN_ARGS = [
     "supervised_trainer.py", "--data", "data_v3",
-    "--batch-size", "512", "--accumulation-steps", "4", "--num-workers", "8",
-    "--val-interval", "2000", "--val-samples", "40000",
+    # 【修正】num-workers を 8 -> 4 に下げた。
+    # 2026-08-23、step 100,000 からの再開時に 6 連続でクラッシュした。
+    # 真因はメモリ不足ではなく (空き 9GB、ページファイルは 36GB 中 147MB しか使用せず、
+    # ディスクも 716GB 空き)、Windows の共有メモリ機構の失敗:
+    #   RuntimeError: Couldn't open shared event: <torch_..._event>, error code: <2>
+    #   (= ERROR_FILE_NOT_FOUND。worker が作った名前付き共有オブジェクトを
+    #      親プロセスが開けない)
+    # クラッシュと再起動を繰り返すと名前付きオブジェクトの残骸が溜まる。
+    # worker を減らせば生成される名前付きオブジェクトも減り、発生確率が下がる。
+    # 速度への影響: 実測 913 samples/s は GPU 側が律速なので軽微なはず。
+    "--batch-size", "512", "--accumulation-steps", "4", "--num-workers", "4",
+    # 【修正】検証間隔 2000 -> 1000。チェックポイントは検証時にしか保存されないので、
+    # 2000 ステップ間隔だと現在の速度で約 1.6 時間ぶんが一度のクラッシュで消える。
+    # 実際クラッシュは約 45 分間隔で起きており、2000 ステップを走り切る前に
+    # 落ちると進捗がゼロのまま同じ区間を延々と再走する危険があった。
+    # 検証 1 回のコスト (40,000 サンプルの前向き) を払ってでも保存頻度を上げる。
+    "--val-interval", "1000", "--val-samples", "40000",
     "--max-samples", "250000000", "--patience", "20", "--lr", "1e-4",
 ]
 
@@ -64,8 +79,12 @@ def current_step() -> int:
         return 0
 
 
-def trainer_pids() -> list[int]:
-    """supervised_trainer を実行中のプロセス (worker は除く)。"""
+def trainer_pids() -> list[int] | None:
+    """supervised_trainer を実行中のプロセス (worker は除く)。
+
+    問い合わせ自体に失敗したときは None を返す。空リスト (= 本当に居ない) と
+    区別できないと、一時的な失敗で走行中の学習の隣にもう一つ起動してしまう。
+    """
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
@@ -74,10 +93,19 @@ def trainer_pids() -> list[int]:
              "$_.CommandLine -notlike '*spawn_main*' } | "
              "Select-Object -ExpandProperty ProcessId"],
             capture_output=True, text=True, timeout=60,
+            # CREATE_NO_WINDOW が無いと、この呼び出しのたびにコンソール窓が
+            # 一瞬開く。poll-seconds=120 なので 2 分ごとに画面に閃いて邪魔になる。
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if out.returncode != 0:
+            return None          # 問い合わせ自体が失敗した
         return [int(x) for x in out.stdout.split() if x.strip().isdigit()]
     except (subprocess.SubprocessError, OSError, ValueError):
-        return []
+        # 【修正】以前はここで [] を返していたため、PowerShell の呼び出しが
+        # 一時的に失敗しただけで「学習プロセスが消えた」と誤判定し、
+        # 走っている学習の隣にもう一つ起動していた。
+        # 「居ない」と「分からない」を区別する。
+        return None
 
 
 def start_trainer() -> None:
@@ -88,6 +116,11 @@ def start_trainer() -> None:
             open("sl_train.err", "w", encoding="utf-8") as err:
         subprocess.Popen(
             [PY, *TRAIN_ARGS], stdout=out, stderr=err,
+            # DETACHED_PROCESS 単体でよい。CREATE_NO_WINDOW と併用してはいけない ——
+            # どちらもコンソール生成のフラグで、Windows では排他的。
+            # 併用すると CreateProcess が失敗して、学習が起動した直後に消える。
+            # 2 分ごとに閃いていた窓は下の trainer_pids() の PowerShell 呼び出しが原因で、
+            # ここではない。
             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
         )
 
@@ -127,7 +160,14 @@ def main() -> int:
             log(f"目標に到達しました (step={step:,})。見張りを終了します")
             return 0
 
-        if not trainer_pids():
+        pids = trainer_pids()
+        if pids is None:
+            # 状態が分からないときは何もしない。次の巡回で見直す。
+            log("プロセス一覧の取得に失敗しました。今回は何もしません")
+            time.sleep(args.poll_seconds)
+            continue
+
+        if not pids:
             if restarts >= args.max_restarts:
                 log(f"再起動上限 {args.max_restarts} に達しました。停止します。"
                     f" 直近のエラー: {tail_error()}")
