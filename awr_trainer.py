@@ -207,16 +207,43 @@ def diagnose(args, device):
             print(f"  {name}: 局内に刺さり有り無し両方を含む局が足りず、測れません")
             continue
         diff, dz, npair = res
-        verdict = ("手を見分けている" if abs(dz) > 2.0 else
-                   "局内では見分けられていない")
-        print(f"  {name}: 局内差 {diff:+.4f}  z = {dz:+.2f}  "
-              f"({npair:,} 局で比較)  -> {verdict}")
+        eff = diff / max(sig.std(), 1e-12)      # 効果量 (信号の sd で正規化)
+        print(f"  {name}: 局内差 {diff:+.4f}  効果量 {eff:+.3f}  z = {dz:+.2f}  "
+              f"({npair:,} 局)  -> {_verdict(eff, dz)}")
+    print("  判定は 効果量 |d|>0.1 かつ z<-4 かつ 符号が負、の 3 つを同時に満たすとき")
 
     sigma = adv_mc.std()
     print(f"\nsd={sigma:.3f} から逆算した beta の目安:")
     for target in (0.1, 0.3, 0.5, 0.8):
         print(f"  実効サンプル {target:.0%} -> beta {beta_for_target_ess(sigma, target):.2f}")
     print("=" * 70)
+
+
+def _verdict(eff: float, z: float) -> str:
+    """3 つを同時に満たすときだけ「使える」と言う。
+
+    【なぜ z>2 では駄目だったか — 偽陽性を実際に踏んだ】
+    完全な乱数で作った偽データに対して delta が z=-2.03 を出し、
+    当初の |z|>2 という判定では「手を見分けている」と表示された。
+    乱数でも 5% は 2 を越えるうえ、A_mc と delta で 2 回検定している。
+    「RL に投資するか」を決める判定材料としては緩すぎる。
+
+    さらに z は標本数で幾らでも大きくなる。本番は数十万〜数百万件あるので、
+    z が大きいことは「差がゼロでない」以上の意味を持たない。
+    **重みに実際の区別を作れるほど差が大きいか** は効果量でしか見えない。
+    A_mc の sd は約 0.6〜1.0 なので、効果量 0.1 は局内で sd の 1 割ぶん
+    動くということ。これを下回ると AWR の重みはほぼ平らになる。
+
+    符号も要る。刺さった手は **負** でなければならない。
+    向きが逆の信号は、小さい lambda や AWR に食わせると間違いを速く学ぶだけ。
+    """
+    if z >= 0 or eff >= 0:
+        return "向きが逆 (使ってはいけない)"
+    if abs(eff) < 0.1:
+        return f"差はあるが小さすぎる (効果量 {abs(eff):.3f} < 0.1)"
+    if z > -4.0:
+        return "有意水準に届かない"
+    return "手を見分けている"
 
 
 def _within_group_var(x: np.ndarray, gid: np.ndarray) -> float:
@@ -292,6 +319,8 @@ def main() -> int:
     ap.add_argument("--value-baseline", choices=["frozen", "online"], default="frozen",
                     help="V(s) を凍結ベースラインから取るか、学習中のモデルから取るか")
     ap.add_argument("--seed", type=int, default=20260824)
+    ap.add_argument("--device", choices=["auto", "cpu", "dml"], default="auto",
+                    help="cpu を選べば SL の走行中でも VRAM を奪わずに診断できる")
     ap.add_argument("--diagnose", action="store_true",
                     help="学習せず、優位性の帰属だけを測って終わる")
     ap.add_argument("--n", type=int, default=50000, help="--diagnose で見る件数")
@@ -302,8 +331,13 @@ def main() -> int:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    device = (torch_directml.device() if torch_directml.is_available()
-              else torch.device("cpu"))
+    if args.device == "cpu":
+        device = torch.device("cpu")
+    elif args.device == "dml":
+        device = torch_directml.device()
+    else:
+        device = (torch_directml.device() if torch_directml.is_available()
+                  else torch.device("cpu"))
     print(f"デバイス: {device}")
 
     if not os.path.exists(args.init):
@@ -399,6 +433,23 @@ def main() -> int:
             kl = F.kl_div(F.log_softmax(logits + m, -1),
                           F.log_softmax(ref_logits + m, -1),
                           log_target=True, reduction="batchmean")
+            if step == 0:
+                # 【計器】dropout 由来の下駄を 1 回だけ測る。
+                # dropout_p=0.30 は学習時だけ効き、錨は eval なので、
+                # **重みが完全に同一でも KL はゼロにならない**。実測 0.32。
+                # これを知らずに KL の絶対値を「方策がどれだけ離れたか」と
+                # 読むと間違える (PPO 側で記録していた kl 0.155〜0.251 も
+                # この下駄と同じ桁で、大半がノイズだった可能性が高い)。
+                # 以後の KL はこの値を基準に増減で読むこと。
+                net.eval()
+                with torch.no_grad():
+                    l_eval, _, _, _, _ = net(s2d, cv, sq, rl_mode=False)
+                net.train()
+                floor = float(F.kl_div(F.log_softmax(logits.detach() + m, -1),
+                                       F.log_softmax(l_eval + m, -1),
+                                       log_target=True, reduction="batchmean"))
+                print(f"KL の dropout 由来の下駄 = {floor:.4f} "
+                      f"(重みが同一でもこれだけ出る。以後は増減で読む)")
 
         total = awr_loss + args.aux_weight * aux + args.kl_coef * kl
         (total / args.accumulation_steps).backward()
