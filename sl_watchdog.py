@@ -159,6 +159,34 @@ def start_trainer() -> None:
                     log(f"{name} を .prev に退避できませんでした。上書きして続けます")
                 else:
                     time.sleep(1.0)
+    # 【修正 2026-08-24】見張り番を Stop-Process で止めたら学習も一緒に消えた。
+    # Stop-Process は単一プロセスしか終了させないので、これは親子関係ではなく
+    # Windows の Job Object による巻き添え。見張り番は Claude Code の
+    # セッションから起動されるので、そのセッションの Job に入っており、
+    # 学習プロセスもそれを継承してしまう。
+    # CREATE_NEW_PROCESS_GROUP は Ctrl+C を防ぐだけで Job 終了は防げない。
+    #
+    # CREATE_BREAKAWAY_FROM_JOB を付けると Job から抜けられる。ただし Job 側が
+    # JOB_OBJECT_LIMIT_BREAKAWAY_OK を許していないと CreateProcess が失敗するので、
+    # 失敗したら付けずにやり直す。「独立できれば嬉しいが、駄目でも学習は始める」。
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    base_flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                  | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    for flags, note in ((base_flags | breakaway, "Job から独立"),
+                        (base_flags, "Job 内 (breakaway 不可)")):
+        try:
+            _spawn_trainer(flags)
+            log(f"学習を起動しました ({note})")
+            return
+        except OSError as exc:
+            if flags == base_flags:
+                raise                       # 最後の手段も駄目なら諦める
+            log(f"CREATE_BREAKAWAY_FROM_JOB が使えません ({exc.__class__.__name__})。"
+                " Job 内で起動します")
+
+
+def _spawn_trainer(flags: int) -> None:
+    global _last_proc
     with open("sl_train.log", "w", encoding="utf-8") as out, \
             open("sl_train.err", "w", encoding="utf-8") as err:
         _last_proc = subprocess.Popen(
@@ -182,8 +210,8 @@ def start_trainer() -> None:
             # 長になるので、親のグループ宛の Ctrl+C / Ctrl+Break は届かなくなる。
             # DETACHED_PROCESS とは併用してよい (排他なのは
             # DETACHED_PROCESS と CREATE_NEW_CONSOLE / CREATE_NO_WINDOW の組)。
-            creationflags=(getattr(subprocess, "DETACHED_PROCESS", 0)
-                           | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
+            # 実際のフラグの決め方は呼び出し元 start_trainer() を参照。
+            creationflags=flags,
         )
 
 
