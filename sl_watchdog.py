@@ -32,6 +32,8 @@ import sys
 import time
 from datetime import datetime
 
+import psutil
+
 HISTORY = "sl_history.csv"
 STATE = "sl_train_state.pth"
 LOG = "sl_watchdog.log"
@@ -84,27 +86,32 @@ def trainer_pids() -> list[int] | None:
 
     問い合わせ自体に失敗したときは None を返す。空リスト (= 本当に居ない) と
     区別できないと、一時的な失敗で走行中の学習の隣にもう一つ起動してしまう。
+
+    【修正 2026-08-23】以前は PowerShell (Get-CimInstance) を呼んでいた。
+    これを poll-seconds=120 ごとに実行するため、2 分おきにコンソール窓が
+    画面に閃いていた。CREATE_NO_WINDOW を付けても、Windows はコンソール自体
+    (conhost.exe) は作るので、根本的にはプロセスを起こさないほうがよい。
+    psutil は既に入っている (7.2.2) ので、子プロセスを一切作らずに済む。
+    速い・窓が出ない・PowerShell の起動失敗という失敗要因が消える、の三つ得。
     """
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
-             "Where-Object { $_.CommandLine -like '*supervised_trainer*' -and "
-             "$_.CommandLine -notlike '*spawn_main*' } | "
-             "Select-Object -ExpandProperty ProcessId"],
-            capture_output=True, text=True, timeout=60,
-            # CREATE_NO_WINDOW が無いと、この呼び出しのたびにコンソール窓が
-            # 一瞬開く。poll-seconds=120 なので 2 分ごとに画面に閃いて邪魔になる。
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if out.returncode != 0:
-            return None          # 問い合わせ自体が失敗した
-        return [int(x) for x in out.stdout.split() if x.strip().isdigit()]
-    except (subprocess.SubprocessError, OSError, ValueError):
-        # 【修正】以前はここで [] を返していたため、PowerShell の呼び出しが
-        # 一時的に失敗しただけで「学習プロセスが消えた」と誤判定し、
-        # 走っている学習の隣にもう一つ起動していた。
-        # 「居ない」と「分からない」を区別する。
+        pids = []
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                info = proc.info
+                if "python" not in (info.get("name") or "").lower():
+                    continue
+                cmd = " ".join(info.get("cmdline") or ())
+                # spawn_main は DataLoader の worker。親だけを数えたい。
+                if "supervised_trainer" in cmd and "spawn_main" not in cmd:
+                    pids.append(proc.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue          # 列挙中に消えたプロセスは無視してよい
+        return pids
+    except Exception:
+        # 「居ない」と「分からない」を区別する。ここで [] を返していた頃は、
+        # 問い合わせが一時的に失敗しただけで「学習プロセスが消えた」と誤判定し、
+        # 走っている学習の隣にもう一つ起動する危険があった。
         return None
 
 
