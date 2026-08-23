@@ -150,6 +150,17 @@ def exit_code_note() -> str:
     return f"終了コード {rc} (0x{rc & 0xFFFFFFFF:08X})"
 
 
+def should_reset_restarts(last_restart_time: float | None, now: float,
+                          window: float) -> bool:
+    """前回の再起動から window 秒より長く保ったなら、数え直してよい。
+
+    初回 (last_restart_time が None) は数え直す対象が無いので False。
+    「毎分死ぬ」場合は窓の中で積み上がって上限に達する — これは本当に
+    人が直すべき状態なので、そうであってほしい。
+    """
+    return last_restart_time is not None and now - last_restart_time > window
+
+
 def start_trainer() -> None:
     global _last_proc
     # 【修正 2026-08-23】ログの世代交代で見張り番ごと死んでいた。
@@ -248,6 +259,9 @@ def main() -> int:
     ap.add_argument("--max-restarts", type=int, default=5,
                     help="この回数を超えて落ちたら諦める (同じ理由で落ち続けるなら人が直すべき)")
     ap.add_argument("--poll-seconds", type=int, default=120)
+    ap.add_argument("--restart-window", type=int, default=1800,
+                    help="この秒数だけ無事に走ったら再起動回数を 0 に戻す "
+                         "(一過性の巻き添えで上限を食い潰さないため)")
     args = ap.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -255,6 +269,7 @@ def main() -> int:
 
     log(f"見張り開始 目標 step={args.target_step:,} 再起動上限={args.max_restarts}")
     restarts = 0
+    last_restart_time: float | None = None
     last_progress_step = current_step()
     last_progress_time = time.time()
 
@@ -282,6 +297,27 @@ def main() -> int:
             if not os.path.exists(STATE):
                 log("再開用の状態ファイルが無いので、勝手に最初から始めません。停止します")
                 return 1
+            # 【修正 2026-08-24】長く安定していたら再起動回数を 0 に戻す。
+            #
+            # 以前は単調増加だったので、稀に起きる短い連続死が積み上がって
+            # 上限を食い潰した。実例: 01:59 に起動したものが 5 時間 45 分
+            # 無事に走ったあと、07:44〜07:47 の 4 分間だけ毎分 1 回死に、
+            # そのあとまた安定した (退出コードは全て 0xC000013A)。
+            # この 4 回は「壊れている」ではなく一過性の巻き添えなのに、
+            # 数え続けると学習が終わる前に上限に達してしまう。
+            # 残り 55 時間に対し、こういう波が 1 日 2〜3 回来れば 30 回は保たない。
+            #
+            # 区別の仕方: 「毎分死ぬ」なら窓の中で積み上がって上限に達する
+            # (これは本当に人が直すべき状態)。一方、間隔が空いていれば
+            # それは一過性なので数え直してよい。systemd の
+            # StartLimitIntervalSec と同じ考え方。
+            now = time.time()
+            if should_reset_restarts(last_restart_time, now, args.restart_window):
+                log(f"前回の再起動から {(now - last_restart_time)/60:.0f} 分は安定して"
+                    f"いたので、再起動回数 {restarts} を 0 に戻します")
+                restarts = 0
+            last_restart_time = now
+
             restarts += 1
             log(f"学習プロセスが消えています (step={step:,})。"
                 f" 再起動 {restarts}/{args.max_restarts}。"
