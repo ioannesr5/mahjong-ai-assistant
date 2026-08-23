@@ -284,7 +284,7 @@ class PolicyInferenceWrapper(nn.Module):
 # ==========================================
 # 4. 独立SL凍結評価モジュール (Independent SL Eval)
 # ==========================================
-def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue):
+def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False):
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
 
@@ -329,7 +329,15 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue):
                 p_out, _ = opp_models[current_player - 1](s_2d, c_vec, seq_h)
 
         masked_logits = p_out + (1.0 - t_mask) * -1e9
-        action_val = torch.argmax(masked_logits, dim=-1).item()
+        if eval_sample:
+            # 【口径の確認用】学習ロールアウトは四席とも「サンプリング」で打つのに、
+            # 評価は貪欲 (argmax) で打っている。エントロピーは全走行で 0.75 前後、
+            # つまり方策は決して決定的ではないので、貪欲評価は分布の最頻値だけを見ている。
+            # PPO の改善が分布の形に出ていた場合、貪欲評価では原理的に見えない。
+            # 学習時と同じサンプラを使うことで、その系統的な取りこぼしを確かめる。
+            action_val = int(directml_safe_masked_sample(p_out, t_mask)[0].item())
+        else:
+            action_val = torch.argmax(masked_logits, dim=-1).item()
 
         next_state_dict, next_mask, _step_reward, done, next_player, info = env.step(action_val)
 
@@ -366,7 +374,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue):
     )
 
 
-def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10):
+def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10,
+                                 eval_sample=False):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -377,7 +386,7 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     workers = []
 
     for i in range(num_eval_workers):
-        p = mp.Process(target=evaluation_worker, args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue))
+        p = mp.Process(target=evaluation_worker, args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue, eval_sample))
         p.start()
         workers.append(p)
 
@@ -639,7 +648,7 @@ class PPOBuffer:
 class PPOKLPenaltyTrainer:
     def __init__(self, model, sl_model, device, num_workers, lr=1.5e-4, kl_beta=0.01,
                  ppo_epochs=4, sil_coef=0.1, entropy_coef=0.01,
-                 gamma=1.0, gae_lambda=0.95):
+                 gamma=1.0, gae_lambda=0.95, adv_norm="batch"):
         self.device = device
         self.model = model.to(self.device)
         self.sl_model = sl_model.to(self.device)
@@ -701,6 +710,11 @@ class PPOKLPenaltyTrainer:
         # V が回報を説明できないと advantage は回報そのもの (= 大半が牌運) の雑音になり、
         # 方策勾配は良い初期化から雑音でランダムウォークするだけになる。
         self.value_only = False
+        # advantage の正規化方式。既定 batch は毎回このバッチの std で割るため、
+        # 信号がどれだけ弱くても更新幅が一定になる。running は反復間 EMA を使う。
+        self.adv_norm = adv_norm
+        self.adv_std_ema: float | None = None
+        self.last_adv_scale = float("nan")
 
     def _build_kl_trust_mask(self, min_ratio: float = 0.5):
         mask = torch.ones(A.N_ACTIONS, device=self.device)
@@ -727,6 +741,8 @@ class PPOKLPenaltyTrainer:
         all_s_2d, all_c_vec, all_seq_h = [], [], []
         all_actions, all_masks, all_old_log_probs = [], [], []
         all_advantages, all_returns, all_old_values = [], [], []
+        # 計器用: V に依存しない、実際の割引後回報 (reward-to-go)
+        all_true_returns: list[float] = []
 
         total_steps = 0
 
@@ -752,6 +768,15 @@ class PPOKLPenaltyTrainer:
 
             all_advantages.extend(w_advantages)
             all_returns.extend(w_advantages + np.array(values))
+            # 実際の reward-to-go。done で切って、V を一切使わずに積む。
+            _rtg = np.zeros(T, dtype=np.float64)
+            _acc = 0.0
+            for t in range(T - 1, -1, -1):
+                if dones[t]:
+                    _acc = 0.0
+                _acc = rewards[t] + self.gamma * _acc
+                _rtg[t] = _acc
+            all_true_returns.extend(_rtg)
 
             all_s_2d.extend(traj["states_2d"])
             all_c_vec.extend(traj["cond_vecs"])
@@ -798,7 +823,20 @@ class PPOKLPenaltyTrainer:
         # advantage は回報そのもの (= 麻雀では大半が牌運) のノイズになる。負なら平均より悪い。
         # SL の value 頭は「0.5*局収支 + 0.5*順位点」という別目標で学んだ絶対量なので、
         # GRP の中心化された回報に対して初期値がどれだけズレているかをここで実測する。
-        _ret_np = np.asarray(all_returns, dtype=np.float64)
+        # 【重大な修正】以前はここで returns を回帰目標に使っていたが、
+        # returns = advantages + values (768 行目) なので
+        #   1 - Var(returns - V)/Var(returns) = 1 - Var(GAE)/Var(GAE + V)
+        # となり、「V が真の回報をどれだけ説明できるか」を全く測っていなかった。
+        # 自己言及的な量なので実際より遥かに良く見え、+0.3〜+0.4 と出ていた。
+        #
+        # オフライン検証 (_oracle_probe.py, 11,984 サンプル):
+        #   実際の回報に対する SL value_head の explained_var は **-1.53**。
+        #   value_head が読む hidden(1024) から回帰しても **+0.013** しか説明できず、
+        #   オラクル観測 (他家の手牌 612 次元) を足しても **+0.016**。
+        #   つまり逐局 GRP 回報は情報を足しても本質的に予測不能。
+        #
+        # ここでは V(s) を、その遷移が属する軌跡の**実際の割引後回報**と突き合わせる。
+        _ret_np = np.asarray(all_true_returns, dtype=np.float64)
         _val_np = np.asarray(all_old_values, dtype=np.float64)
         _ret_var = float(_ret_np.var())
         self.last_explained_var = (
@@ -807,9 +845,29 @@ class PPOKLPenaltyTrainer:
         self.last_value_mean = float(_val_np.mean())
         self.last_return_mean = float(_ret_np.mean())
 
+        # 【advantage の正規化】既定 (batch) は毎回このバッチの標準偏差で割る。
+        # つまり真の信号がどれだけ弱くても更新幅は常に一定になる ——
+        # 「kl がどこまで離れたかで順位が決まる」という実測 (5 点で単調) と整合する挙動。
+        #
+        # running: 標準偏差を反復間の指数移動平均にする。尺度は平均的に 1 のままなので
+        #   学習率と交絡しないが、信号の弱いバッチはそのぶん更新が小さくなる。
+        #   これが検証したい仮説そのもの。
+        # center: 平均を引くだけ。ベースラインとしての性質は保つが尺度が ~0.3 に落ちるため
+        #   実効学習率が 3 倍下がるのと同義になり、単変数にならない (比較用に残す)。
         adv_mean = advantages.mean()
         adv_std = torch.sqrt(torch.mean((advantages - adv_mean) ** 2) + 1e-8)
-        advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+        if self.adv_norm == "running":
+            cur = float(adv_std)
+            if self.adv_std_ema is None:
+                self.adv_std_ema = cur
+            else:
+                self.adv_std_ema = 0.9 * self.adv_std_ema + 0.1 * cur
+            advantages = (advantages - adv_mean) / (self.adv_std_ema + 1e-8)
+        elif self.adv_norm == "center":
+            advantages = advantages - adv_mean
+        else:
+            advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+        self.last_adv_scale = float(torch.sqrt(torch.mean(advantages ** 2)))
 
         classes = torch.arange(54, device=self.device).unsqueeze(0)
         one_hot_actions = (actions.unsqueeze(1) == classes).to(torch.float32)
@@ -1002,6 +1060,12 @@ if __name__ == "__main__":
                     help="割引率。1.0 未満は信用割当の射程を縮めて分散を下げるが目的関数がずれる")
     ap.add_argument("--gae-lambda", type=float, default=0.95,
                     help="GAE の lambda。下げると V に頼る分バイアスが増える")
+    ap.add_argument("--reset-value-head", action="store_true",
+                    help="開始時に value_head をゼロ初期化する。SL の value 頭は別目標の"
+                         "絶対量なので GRP 回報に対して explained_var = -1.53 と実測された")
+    ap.add_argument("--adv-norm", choices=["batch", "running", "center"], default="batch",
+                    help="advantage 正規化。batch=毎回のstdで割る(従来), "
+                         "running=反復間EMAのstdで割る, center=平均を引くだけ")
     ap.add_argument("--value-warmup", type=int, default=0,
                     help="最初の N イテレーションは価値頭と補助頭だけを学習し、方策を凍結する")
     ap.add_argument("--opponent", choices=["self", "sl"], default="self",
@@ -1014,6 +1078,15 @@ if __name__ == "__main__":
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
     ap.add_argument("--eval-only-hanchan", type=int, default=600)
+    # 【メモリ】評価は 10 プロセスが同時に起動し、1 つ約 855MB を一気に確保する。
+    # 学習側 (主 5.7GB + 30 worker 1.7GB) が常駐したままなので、
+    # 32GB 機では空きが 2GB を切り、VSCode の描画プロセスが OOM で落ちた
+    # (code 0xE0000008)。並列度は対局内容に影響しないので、下げれば安全に峰値を削れる。
+    ap.add_argument("--eval-workers", type=int, default=10,
+                    help="評価の並列プロセス数。下げると峰値メモリが減り、評価は線形に遅くなる")
+    # 学習ロールアウトはサンプリング、評価は貪欲 —— 同じ方策を別の口径で測っている。
+    ap.add_argument("--eval-sample", action="store_true",
+                    help="評価も学習と同じサンプリングで打つ (既定は貪欲)")
     cli = ap.parse_args()
 
     if cli.eval_only:
@@ -1027,9 +1100,11 @@ if __name__ == "__main__":
         _b.load_state_dict(load_policy_state("sl_baseline_frozen.pth")[1])
         _a.eval()
         _b.eval()
-        print(f"[Eval-only] {cli.eval_only}  vs  sl_baseline_frozen.pth")
+        print(f"[Eval-only] {cli.eval_only}  vs  sl_baseline_frozen.pth"
+              f"  ({'サンプリング' if cli.eval_sample else '貪欲'}手番)")
         _res = parallel_evaluate_against_sl(
-            _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=10)
+            _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
+            eval_sample=cli.eval_sample)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)
@@ -1050,6 +1125,7 @@ if __name__ == "__main__":
     EVAL_INTERVAL = cli.eval_interval
     EVAL_HANCHAN = cli.eval_hanchan
     OPPONENT_MODE = cli.opponent
+    EVAL_WORKERS = cli.eval_workers
     VALUE_WARMUP = cli.value_warmup
     if VALUE_WARMUP:
         print(f" -> [Warmup] 最初の {VALUE_WARMUP} イテレーションは価値頭のみ学習します "
@@ -1162,6 +1238,19 @@ if __name__ == "__main__":
                 " -> [Info] 利用可能なチェックポイントが検出されませんでした。SLベースポリシーから全く新しい Phase 1 の学習を開始します"
             )
 
+    # 【計器で判明】SL の value_head は PPO の起点として「無いより悪い」。
+    # オフライン検証 (_oracle_probe.py, 11,984 サンプル, 時系列分割):
+    #   SL の value_head をそのまま使った explained_var = -1.5297
+    #   (残差の分散が回報の分散の 2.5 倍。ゼロを予測するほうがまだ良い)
+    # 理由: SL の value 目標は「0.5*局収支/10000 + 0.5*終局順位点」という**絶対量**、
+    # PPO の回報は telescope 済みの**中心化された差分**。単位も中心も違う。
+    # ゼロ初期化なら少なくとも「平均を予測する」ところから始まる。
+    if cli.reset_value_head:
+        torch.nn.init.zeros_(model.value_head.weight)
+        torch.nn.init.zeros_(model.value_head.bias)
+        print(" -> [Init] value_head をゼロ初期化しました "
+              "(SL の value 頭は GRP 回報に対して explained_var = -1.53)")
+
     # 【新增】共享内存 Phase，用于 Worker 节点动态提取塑形权重
     shared_phase = mp.Value("i", current_phase)
 
@@ -1177,8 +1266,11 @@ if __name__ == "__main__":
         model, sl_base_model, device, num_workers=NUM_WORKERS, lr=current_lr,
         kl_beta=current_kl, ppo_epochs=cli.ppo_epochs,
         sil_coef=cli.sil_coef, entropy_coef=cli.entropy_coef,
-        gamma=cli.gamma, gae_lambda=cli.gae_lambda
+        gamma=cli.gamma, gae_lambda=cli.gae_lambda, adv_norm=cli.adv_norm
     )
+    if cli.adv_norm != "batch":
+        print(f" -> [Adv] advantage 正規化 = {cli.adv_norm} "
+              "(batch は信号が弱くても更新幅が一定になる)")
     if cli.gamma != 1.0 or cli.gae_lambda != 0.95:
         print(f" -> [GAE] gamma={cli.gamma} lambda={cli.gae_lambda} "
               "(gamma<1 は信用割当の射程を縮めて分散を下げるが、"
@@ -1384,7 +1476,8 @@ if __name__ == "__main__":
             if getattr(trainer, "last_explained_var", None) is not None:
                 print(f"   [Value] explained_var={trainer.last_explained_var:+.3f}  "
                       f"return: mean={trainer.last_return_mean:+.4f} std={trainer.last_return_std:.4f}  "
-                      f"V(mean)={trainer.last_value_mean:+.4f}")
+                      f"V(mean)={trainer.last_value_mean:+.4f}  "
+                      f"adv_rms={trainer.last_adv_scale:.3f}")
             if abs(trainer.last_first_epoch_ratio - 1.0) > 0.02:
                 print(
                     f"⚠️ [Sanity] 第0エポックの重要度比が {trainer.last_first_epoch_ratio:.4f} です "
@@ -1408,7 +1501,8 @@ if __name__ == "__main__":
                 print(f"\n--- [Eval] Iter {it}: 500輪定期評価を実行します ---")
 
                 avg_rank, avg_net, win_r, deal_r = parallel_evaluate_against_sl(
-                    trainer.model, sl_base_model, total_hanchan=EVAL_HANCHAN, num_eval_workers=10
+                    trainer.model, sl_base_model, total_hanchan=EVAL_HANCHAN,
+                    num_eval_workers=EVAL_WORKERS
                 )
 
                 eval_rank_history.append(avg_rank)
