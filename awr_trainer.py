@@ -65,6 +65,28 @@ STATE = "awr_train_state.pth"
 OUT = "smart_mahjong_awr.pth"
 
 
+class TemporalDataset(MahjongSupervisedDataset):
+    """時系列キーも返す版。supervised_trainer には触らず継承で足す。
+
+    h5 には game_id / kyoku_id / step_id / actor が最初から入っているのに、
+    SL の Dataset は返していなかった (SL には要らないので当然)。
+    この 4 つが揃うと (s_t, a_t, s_{t+1}) を正確に組み直せる:
+        (game_id, kyoku_id)        1 局を一意に決める
+        actor                      同じ打ち手の決定だけを繋ぐ
+        step_id                    局内の順番
+    data_builder は imap_unordered なので牌譜どうしの順序は保証されないが、
+    このキーで並べ直せるので問題にならない。
+    """
+
+    def __getitem__(self, idx):
+        item = super().__getitem__(idx)      # ここで _ensure_open() 済み
+        f = self.file
+        for name, dtype in (("game_id", torch.long), ("kyoku_id", torch.long),
+                            ("step_id", torch.long), ("actor", torch.long)):
+            item[name] = torch.tensor(int(f[name][idx]), dtype=dtype)
+        return item
+
+
 def load_sl_weights(path: str):
     sd = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(sd, dict):
@@ -96,64 +118,155 @@ def rewards_from_batch(batch, mix: float, device) -> torch.Tensor:
 
 @torch.no_grad()
 def diagnose(args, device):
-    """優位性が「手」を区別できているのか「局」までなのかを測る。
+    """優位性が「手」を区別できるのかを、2 つの定義について測る。
 
-    同じ局の決定は R を共有するので、A の局内での差は V(s) の差だけから来る。
-    局内分散が全分散に対してどれだけあるかが、AWR が手を区別できる余地そのもの。
+    定義 1 — モンテカルロ  A_mc = R - V(s)
+        R は同じ局の全決定で共有されるので、局内の差は V(s) の差からしか出ない。
+        局内分散 / 全分散 が「手を区別できる余地」そのもの。
 
-    牌譜には局 id が無いので、target_score が同じ連続した並びを 1 つの局とみなす。
-    val は shuffle しないので、この近似は素直に効く。
+    定義 2 — 時序差分     delta_t = r_t + V(s_{t+1}) - V(s_t)
+        局の途中に即時報酬は無いので局内では delta_t = V(s_{t+1}) - V(s_t)、
+        局の最後だけ delta_T = R - V(s_T)。**定義からして 1 手ごと**で、
+        R の共有に縛られない。ここが定義 1 との決定的な差。
+        V の逐局回報に対する説明力は低い (explained_var -1.53) が、delta が要求
+        するのは「隣り合う状態の V の相対変化」だけで、要求はずっと弱い。
+
+    判定 (どちらの定義でも同じ問いを立てる):
+        その優位性は「他家の待ちに刺さった打牌」を **同じ局の中で** 見分けるか。
+        局を跨いだ比較だと「放銃した局は R が低い」だけで差が出てしまい、
+        1 手を見ているのか局を見ているのか区別できない。探針が測ったのは
+        こちら (Cohen's d = -0.615)。ここでは局内に層別して測り直す。
     """
-    ds = MahjongSupervisedDataset(os.path.join(args.data, "val_dataset.h5"), is_train=False)
+    ds = TemporalDataset(os.path.join(args.data, "val_dataset.h5"), is_train=False)
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=0)
     net = build_net(device, load_sl_weights(args.init)).eval()
 
-    advs, keys = [], []
+    cols = {k: [] for k in ("v", "r", "game", "kyoku", "step", "actor",
+                            "dtype", "act", "hit")}
     seen = 0
     for batch in tqdm(loader, desc="診断", leave=False):
         s2d = batch["state_2d"].to(device).float()
         cv = batch["cond_vec"].to(device).float()
         sq = batch["seq_hist"].to(device)
         _, v, _, _, _ = net(s2d, cv, sq, rl_mode=False)
-        r = rewards_from_batch(batch, args.reward_mix, device)
-        advs.append((r - v.squeeze(-1).float()).cpu().numpy())
-        # 局の代理キー: 局収支と順位点の組
-        keys.append(np.stack([batch["target_value"].numpy(),
-                              batch["target_value_final"].numpy()], 1))
-        seen += len(r)
+        cols["v"].append(v.squeeze(-1).float().cpu().numpy())
+        cols["r"].append(rewards_from_batch(batch, args.reward_mix, device).cpu().numpy())
+        for src, dst in (("game_id", "game"), ("kyoku_id", "kyoku"),
+                         ("step_id", "step"), ("actor", "actor"),
+                         ("decision_type", "dtype"), ("target_action", "act")):
+            cols[dst].append(batch[src].numpy())
+        # 打った牌が誰かの待ちに一致したか (target_waits は 3x34)
+        w = batch["target_waits"].numpy().reshape(-1, 3, 34)
+        a = batch["target_action"].numpy()
+        ok = (a >= 0) & (a < 34)
+        hit = np.zeros(len(a), dtype=bool)
+        hit[ok] = w[ok][np.arange(ok.sum()), :, a[ok]].sum(1) > 0
+        cols["hit"].append(hit)
+        seen += len(a)
         if seen >= args.n:
             break
 
-    adv = np.concatenate(advs).astype(np.float64)
-    key = np.concatenate(keys)
-    # 同じ (局収支, 順位点) の連続を 1 局とみなす
-    change = np.any(key[1:] != key[:-1], axis=1)
-    gid = np.concatenate([[0], np.cumsum(change)])
+    d = {k: np.concatenate(v) for k, v in cols.items()}
+    V = d["v"].astype(np.float64)
+    R = d["r"].astype(np.float64)
+    adv_mc = R - V
 
-    total_var = adv.var()
-    within = 0.0
-    for g in np.unique(gid):
-        m = gid == g
-        if m.sum() > 1:
-            within += adv[m].var() * m.sum()
-    within /= len(adv)
-    between = total_var - within
-    sigma = adv.std()
+    # --- 局と手番の並べ直し -------------------------------------------
+    # (game, kyoku) が 1 局、そのなかで actor ごとに step 順に並べる
+    order = np.lexsort((d["step"], d["actor"], d["kyoku"], d["game"]))
+    kyoku_key = d["game"].astype(np.int64) * 1000 + d["kyoku"]
+    seat_key = kyoku_key * 8 + d["actor"]
 
-    print("\n" + "=" * 68)
-    print(f"優位性 A: 平均 {adv.mean():+.4f}  sd {sigma:.4f}  ({len(adv):,} 件)")
-    print(f"  代理局数 {len(np.unique(gid)):,}  平均 {len(adv)/len(np.unique(gid)):.1f} 手/局")
-    print(f"  全分散   {total_var:.4f}")
-    print(f"  局内分散 {within:.4f}  ({within/total_var:.1%})  <- 手を区別できる余地")
-    print(f"  局間分散 {between:.4f}  ({between/total_var:.1%})  <- 局しか区別しない分")
-    if within / total_var < 0.05:
-        print("  -> 局内がほぼ 0。AWR は手ではなく局しか区別できない。ここが上限。")
-    else:
-        print("  -> 局内に実質的な分散がある。手ごとの重み付けに意味がある。")
+    print("\n" + "=" * 70)
+    n_kyoku = len(np.unique(kyoku_key))
+    print(f"{len(V):,} 件 / {n_kyoku:,} 局 (平均 {len(V)/max(1,n_kyoku):.1f} 手/局)")
+
+    # --- 定義 1: モンテカルロ -----------------------------------------
+    within = _within_group_var(adv_mc, kyoku_key)
+    total = adv_mc.var()
+    print(f"\n[定義 1] A_mc = R - V(s)   平均 {adv_mc.mean():+.4f}  sd {adv_mc.std():.4f}")
+    print(f"  全分散 {total:.4f} = 局内 {within:.4f} ({within/total:.1%})"
+          f" + 局間 {total-within:.4f} ({1-within/total:.1%})")
+
+    # --- 定義 2: 時序差分 ---------------------------------------------
+    delta = _td_residual(V, R, seat_key, order)
+    w_td = _within_group_var(delta, kyoku_key)
+    t_td = delta.var()
+    print(f"\n[定義 2] delta = V(s') - V(s)   平均 {delta.mean():+.4f}  sd {delta.std():.4f}")
+    print(f"  全分散 {t_td:.4f} = 局内 {w_td:.4f} ({w_td/t_td:.1%})"
+          f" + 局間 {t_td-w_td:.4f} ({1-w_td/t_td:.1%})")
+    print("  (局内の割合が高いほど「手」を見ている。定義 2 はここが高いはず)")
+
+    # --- 局内に層別した放銃検定 (本命) --------------------------------
+    print("\n[検定] 同じ局の中で、待ちに刺さった打牌を見分けられるか")
+    print("  局を跨ぐと『放銃した局は R が低い』だけで差が出るので、局内で測る")
+    is_dis = (d["dtype"] == 0) & (d["act"] >= 0) & (d["act"] < 34)
+    for name, sig in (("A_mc ", adv_mc), ("delta", delta)):
+        res = _within_group_effect(sig, d["hit"], kyoku_key, is_dis)
+        if res is None:
+            print(f"  {name}: 局内に刺さり有り無し両方を含む局が足りず、測れません")
+            continue
+        diff, dz, npair = res
+        verdict = ("手を見分けている" if abs(dz) > 2.0 else
+                   "局内では見分けられていない")
+        print(f"  {name}: 局内差 {diff:+.4f}  z = {dz:+.2f}  "
+              f"({npair:,} 局で比較)  -> {verdict}")
+
+    sigma = adv_mc.std()
     print(f"\nsd={sigma:.3f} から逆算した beta の目安:")
     for target in (0.1, 0.3, 0.5, 0.8):
         print(f"  実効サンプル {target:.0%} -> beta {beta_for_target_ess(sigma, target):.2f}")
-    print("=" * 68)
+    print("=" * 70)
+
+
+def _within_group_var(x: np.ndarray, gid: np.ndarray) -> float:
+    """群内分散 (群の大きさで重み付けした平均)。全分散から引けば群間分散。"""
+    order = np.argsort(gid, kind="stable")
+    xs, gs = x[order], gid[order]
+    bounds = np.flatnonzero(np.diff(gs)) + 1
+    acc = 0.0
+    for part in np.split(xs, bounds):
+        if len(part) > 1:
+            acc += part.var() * len(part)
+    return acc / len(x)
+
+
+def _td_residual(V: np.ndarray, R: np.ndarray, seat_key: np.ndarray,
+                 order: np.ndarray) -> np.ndarray:
+    """delta_t = V(s_{t+1}) - V(s_t)、その打ち手の最後の決定だけ R - V(s_T)。
+
+    同じ (局, 打ち手) の中で step 順に繋ぐ。局を跨いで繋いではいけない
+    (跨ぐと配牌のリセットを「この 1 手の効果」として数えてしまう)。
+    """
+    delta = np.empty_like(V)
+    ks = seat_key[order]
+    last_of_seat = np.append(np.diff(ks) != 0, True)   # その席の最後の決定か
+    idx = order
+    nxt = np.roll(idx, -1)
+    delta[idx] = np.where(last_of_seat, R[idx] - V[idx], V[nxt] - V[idx])
+    return delta
+
+
+def _within_group_effect(sig: np.ndarray, hit: np.ndarray, gid: np.ndarray,
+                         mask: np.ndarray):
+    """局内で「刺さった手」と「刺さらぬ手」の signal 差を測る。
+
+    局ごとに両方が存在する場合だけ差を取り、局を跨いだ違い (放銃局は R が低い)
+    を完全に相殺する。残った差は 1 手に帰属する信号としか解釈できない。
+    """
+    s, h, g = sig[mask], hit[mask], gid[mask]
+    order = np.argsort(g, kind="stable")
+    s, h, g = s[order], h[order], g[order]
+    diffs = []
+    for part_s, part_h in zip(np.split(s, np.flatnonzero(np.diff(g)) + 1),
+                              np.split(h, np.flatnonzero(np.diff(g)) + 1)):
+        if part_h.any() and (~part_h).any():
+            diffs.append(part_s[part_h].mean() - part_s[~part_h].mean())
+    if len(diffs) < 30:
+        return None
+    diffs = np.asarray(diffs)
+    se = diffs.std(ddof=1) / np.sqrt(len(diffs))
+    return float(diffs.mean()), float(diffs.mean() / max(se, 1e-12)), len(diffs)
 
 
 def main() -> int:
