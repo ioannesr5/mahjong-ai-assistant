@@ -37,7 +37,36 @@ import psutil
 HISTORY = "sl_history.csv"
 STATE = "sl_train_state.pth"
 LOG = "sl_watchdog.log"
-PY = os.path.join(".venv", "Scripts", "python.exe")
+def _interpreter() -> str:
+    """学習を起こすのに使う実行ファイル。**pythonw.exe を優先する。**
+
+    【なぜ python.exe ではいけないか — 2026-08-24 に実測で判明】
+    python.exe はコンソールサブシステムの実行ファイルなので、
+    **DETACHED_PROCESS を指定してもコンソールが付く**。実測:
+
+        起動の仕方                 子孫にぶら下がる conhost.exe
+        真の解釈器 python.exe                1
+        venv の stub python.exe              1
+        pythonw.exe                          0
+
+    コンソールが付いていると CTRL_CLOSE_EVENT が届く。つまり
+    **利用者が無関係な PowerShell の窓を閉じただけで学習が死ぬ**。
+    そのとき出る終了コードが 0xC000013A で、本日 07:44〜07:47 に
+    4 連続で死んだのはこれだった (利用者が手で窓を 1 つ閉じたと証言)。
+
+    pythonw.exe は GUI サブシステムなのでコンソールを一切持たない。
+    持たなければコンソールの制御イベントは原理的に届かない。
+    stdout/stderr はファイルに向けているので出力は失われない
+    (tqdm が stderr に書く進捗も含めて実測で確認済み)。
+
+    CREATE_NEW_PROCESS_GROUP と CREATE_BREAKAWAY_FROM_JOB は引き続き付ける。
+    別の経路 (Ctrl+C の伝播、Job の終了) を塞ぐもので、互いに代わりにならない。
+    """
+    w = os.path.join(".venv", "Scripts", "pythonw.exe")
+    return w if os.path.exists(w) else os.path.join(".venv", "Scripts", "python.exe")
+
+
+PY = _interpreter()
 
 TRAIN_ARGS = [
     "supervised_trainer.py", "--data", "data_v3",
