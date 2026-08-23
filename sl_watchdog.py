@@ -142,24 +142,48 @@ def exit_code_note() -> str:
 
 def start_trainer() -> None:
     global _last_proc
+    # 【修正 2026-08-23】ログの世代交代で見張り番ごと死んでいた。
+    #   PermissionError: [WinError 32] 別のプロセスが使用中です
+    # 直前に殺した学習プロセス (と DataLoader worker) がまだハンドルを
+    # 手放していないと os.replace は失敗する。Windows では珍しくない。
+    # ログを回せないのは些細な不都合であって、監視を放棄する理由にはならない。
     for name in ("sl_train.log", "sl_train.err"):
-        if os.path.exists(name):
-            os.replace(name, f"{name}.prev")
+        if not os.path.exists(name):
+            continue
+        for attempt in range(5):
+            try:
+                os.replace(name, f"{name}.prev")
+                break
+            except OSError:
+                if attempt == 4:
+                    log(f"{name} を .prev に退避できませんでした。上書きして続けます")
+                else:
+                    time.sleep(1.0)
     with open("sl_train.log", "w", encoding="utf-8") as out, \
             open("sl_train.err", "w", encoding="utf-8") as err:
         _last_proc = subprocess.Popen(
-            # -u = 出力をバッファしない。
-            # stdout がファイルなので Python は既定でブロックバッファする。
-            # 落ちるのが必ず検証の境界なのに、検証の print がバッファに残ったまま
-            # 消えるため、「検証の中で落ちた」のか「その直後の
-            # atomic_save (687MB) で落ちた」のかが切り分けられなかった。
+            # -u = 出力をバッファしない。stdout がファイルなので Python は
+            # 既定でブロックバッファし、落ちるとバッファごと消えてしまう。
             [PY, "-u", *TRAIN_ARGS], stdout=out, stderr=err,
-            # DETACHED_PROCESS 単体でよい。CREATE_NO_WINDOW と併用してはいけない ——
-            # どちらもコンソール生成のフラグで、Windows では排他的。
-            # 併用すると CreateProcess が失敗して、学習が起動した直後に消える。
-            # 2 分ごとに閃いていた窓は下の trainer_pids() の PowerShell 呼び出しが原因で、
-            # ここではない。
-            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            # 【真因 2026-08-23】本日 14 回落ちた原因はこれだった。
+            # 終了コードが 0xC000013A (STATUS_CONTROL_C_EXIT) = コンソールの
+            # 制御イベント (Ctrl+C / Ctrl+Break) による終了。
+            # traceback も WER イベントも TDR も出ないのは、異常終了ではなく
+            # OS による意図的な終了だから。err に出ていた
+            #   EOFError: Ran out of input (reduction.pickle.load)
+            # は親を殺された DataLoader worker の断末魔で、原因ではなく結果。
+            #
+            # 見張り番は Claude Code の bash セッションから起動されるため、
+            # その bash とコンソールを共有してしまう。bash 側の終了や
+            # バックグラウンドジョブの片付けで Ctrl+Break がプロセスグループ全体に
+            # 伝播し、学習まで巻き添えで死んでいた。
+            #
+            # CREATE_NEW_PROCESS_GROUP を付けると新しいプロセスグループの
+            # 長になるので、親のグループ宛の Ctrl+C / Ctrl+Break は届かなくなる。
+            # DETACHED_PROCESS とは併用してよい (排他なのは
+            # DETACHED_PROCESS と CREATE_NEW_CONSOLE / CREATE_NO_WINDOW の組)。
+            creationflags=(getattr(subprocess, "DETACHED_PROCESS", 0)
+                           | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
         )
 
 
