@@ -169,6 +169,13 @@ def start_trainer() -> None:
     # CREATE_BREAKAWAY_FROM_JOB を付けると Job から抜けられる。ただし Job 側が
     # JOB_OBJECT_LIMIT_BREAKAWAY_OK を許していないと CreateProcess が失敗するので、
     # 失敗したら付けずにやり直す。「独立できれば嬉しいが、駄目でも学習は始める」。
+    # 【既知の挙動 — 起動直後の 1 回だけは道連れになる】
+    # 見張り番を Start-Process で起こしたあと、その PowerShell 呼び出しが
+    # まだ生きているあいだに立ち上げた学習は、呼び出しが終わる瞬間に
+    # 0xC000013A で一緒に死ぬ。実測 2026-08-24 00:41:49 起動 -> 00:42:49 死亡。
+    # 呼び出しが終わったあとに見張り番が自力で立て直した 2 個目は安定する
+    # (同 00:42:49 起動、その後こちらが pytest や git を何度も回しても生存)。
+    # つまり「起動時に再起動が 1 回余分に出る」のは想定内で、異常ではない。
     breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
     base_flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
                   | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
