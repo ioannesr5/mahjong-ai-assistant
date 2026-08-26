@@ -32,8 +32,39 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+
+class IndexedSubset(Dataset):
+    """元の Dataset の先頭 n 件だけを見せ、標本の索引も一緒に返す。
+
+    【なぜ要るか】delta は事前計算した配列から索引で引く。
+    DataLoader はランダム抽出なので、どの標本だったかが batch の中に
+    残っていないと引けない。先頭 n 件に絞るのは、事前計算が
+    全量に届かない (105M 件は 27 時間かかる) ため。
+
+    【なぜ awr_trainer.py ではなくここに置くか】
+    Windows の multiprocessing は spawn なので、DataLoader の worker に
+    Dataset を pickle して渡す。`__main__` として走っているスクリプトの中で
+    定義したクラスは、worker 側で読み直したときに別物になり
+      PicklingError: it's not the same object as __main__.IndexedSubset
+    で落ちる。import される側のモジュールに置けば同一性が保たれる。
+    2026-08-27 に実際にこれで起動直後に落ちた。
+    """
+
+    def __init__(self, base, n: int):
+        self.base, self.n = base, int(n)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i):
+        d = self.base[i]
+        d["sample_index"] = np.int64(i)
+        return d
 
 
 def advantage_weights(adv: torch.Tensor, beta: float,

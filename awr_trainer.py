@@ -52,7 +52,8 @@ import torch_directml
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from awr import awr_policy_loss, beta_for_target_ess, predicted_ess
+from awr import (IndexedSubset, awr_policy_loss, beta_for_target_ess,
+                 predicted_ess)
 from models import SmartMahjongMultiTaskNet
 # SL 側には触らない。読むだけ。
 from supervised_trainer import (
@@ -131,27 +132,6 @@ def rewards_from_batch(batch, mix: float, device) -> torch.Tensor:
 
 
 @torch.no_grad()
-class IndexedSubset(torch.utils.data.Dataset):
-    """元の Dataset の先頭 n 件だけを見せ、標本の索引も一緒に返す。
-
-    【なぜ要るか】delta は事前計算した配列から索引で引く。
-    DataLoader はランダム抽出なので、どの標本だったかが batch の中に
-    残っていないと引けない。先頭 n 件に絞るのは、事前計算が
-    全量に届かない (105M 件は 27 時間かかる) ため。
-    """
-
-    def __init__(self, base, n: int):
-        self.base, self.n = base, int(n)
-
-    def __len__(self) -> int:
-        return self.n
-
-    def __getitem__(self, i):
-        d = self.base[i]
-        d["sample_index"] = np.int64(i)
-        return d
-
-
 def diagnose(args, device):
     """優位性が「手」を区別できるのかを、2 つの定義について測る。
 
