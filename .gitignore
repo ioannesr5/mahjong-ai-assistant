@@ -121,3 +121,4 @@ broken_run_archive/
 # 実験ログの置き場。中身は *.log で無視されるが、
 # 空のディレクトリを残さないよう明示しておく。
 experiments/logs/
+*.npy

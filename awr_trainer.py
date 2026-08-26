@@ -131,6 +131,27 @@ def rewards_from_batch(batch, mix: float, device) -> torch.Tensor:
 
 
 @torch.no_grad()
+class IndexedSubset(torch.utils.data.Dataset):
+    """元の Dataset の先頭 n 件だけを見せ、標本の索引も一緒に返す。
+
+    【なぜ要るか】delta は事前計算した配列から索引で引く。
+    DataLoader はランダム抽出なので、どの標本だったかが batch の中に
+    残っていないと引けない。先頭 n 件に絞るのは、事前計算が
+    全量に届かない (105M 件は 27 時間かかる) ため。
+    """
+
+    def __init__(self, base, n: int):
+        self.base, self.n = base, int(n)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i):
+        d = self.base[i]
+        d["sample_index"] = np.int64(i)
+        return d
+
+
 def diagnose(args, device):
     """優位性が「手」を区別できるのかを、2 つの定義について測る。
 
@@ -336,6 +357,12 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20260824)
     ap.add_argument("--device", choices=["auto", "cpu", "dml"], default="auto",
                     help="cpu を選べば SL の走行中でも VRAM を奪わずに診断できる")
+    ap.add_argument("--advantage", choices=["mc", "delta"], default="mc",
+                    help="mc = R - V(s) (既定)。delta = V(s') - V(s)。"
+                         "delta は診断で効果量が 4 倍 (-2.648 対 -0.663) だが、"
+                         "時系列が要るので precompute_delta.py での事前計算が前提")
+    ap.add_argument("--delta-file", default="delta_train.npy",
+                    help="--advantage delta のときに読む事前計算済みの配列")
     ap.add_argument("--diagnose", action="store_true",
                     help="学習せず、優位性の帰属だけを測って終わる")
     ap.add_argument("--n", type=int, default=50000, help="--diagnose で見る件数")
@@ -369,8 +396,10 @@ def main() -> int:
 
     # 優位性の基準。既定は凍結。学習中のモデルから取ると A が学習と一緒に動き、
     # beta の掃引が「A の分布の変化」と混ざって単変数の対照にならない。
+    # delta は事前計算済みなので、凍結ベースラインの前向きは要らない。
+    # 毎ステップ 1 回まるごと省けるので学習は倍近く速くなる。
     baseline = None
-    if args.value_baseline == "frozen":
+    if args.value_baseline == "frozen" and args.advantage == "mc":
         baseline = build_net(device, sl_weights).eval()
         for p in baseline.parameters():
             p.requires_grad_(False)
@@ -384,13 +413,34 @@ def main() -> int:
 
     ds = MahjongSupervisedDataset(os.path.join(args.data, "train_dataset.h5"),
                                   is_train=True, seed=args.seed)
+    delta_arr = None
+    if args.advantage == "delta":
+        if not os.path.exists(args.delta_file):
+            raise SystemExit(
+                f"{args.delta_file} がありません。先に precompute_delta.py を実行してください")
+        delta_arr = np.load(args.delta_file)
+        n_use = min(len(delta_arr), len(ds))
+        print(f"delta を読み込みました: {args.delta_file}  {len(delta_arr):,} 件 "
+              f"(使うのは先頭 {n_use:,} 件)")
+        print(f"  delta: 平均 {delta_arr.mean():+.4f}  sd {delta_arr.std():.4f}")
+        ds = IndexedSubset(ds, n_use)
     sampler = ResumableRandomSampler(len(ds), seed=args.seed)
     loader = DataLoader(ds, batch_size=args.batch_size, sampler=sampler,
                         num_workers=args.num_workers, pin_memory=True,
                         persistent_workers=args.num_workers > 0, drop_last=True)
     print(f"データ {len(ds):,} 件  1 epoch = {len(loader):,} バッチ")
-    print(f"beta={args.beta} -> 実効サンプルの見込み "
-          f"{predicted_ess(1.0, args.beta):.1%} (sd=1.0 を仮定)")
+    # 【修正 2026-08-27】以前は常に sd=1.0 を仮定して表示していた。
+    # 本物のデータでは A_mc の sd は 0.557、delta は 0.156 なので、
+    # 表示が実測と大きくずれて誤解を招いていた (beta=0.67 で
+    # 「10.8%」と出るが実測は 48.8%)。分かる場合は実測 sd を使う。
+    _sd = float(delta_arr.std()) if delta_arr is not None else None
+    if _sd is not None:
+        print(f"beta={args.beta} -> 実効サンプルの見込み "
+              f"{predicted_ess(_sd, args.beta):.1%} (実測 sd={_sd:.3f})")
+    else:
+        print(f"beta={args.beta} -> 実効サンプルの見込み "
+              f"{predicted_ess(1.0, args.beta):.1%} (sd=1.0 の仮定。"
+              f"A_mc の実測 sd は 0.557 なので実際はもっと高く出る)")
 
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-2)
 
@@ -422,11 +472,16 @@ def main() -> int:
 
         r = rewards_from_batch(batch, args.reward_mix, device)
         with torch.no_grad():
-            if baseline is not None:
+            if delta_arr is not None:
+                # delta_t = V(s') - V(s)。局の最後だけ R - V(s_T)。
+                # 事前計算してあるので索引で引くだけ。
+                _idx = batch["sample_index"].numpy()
+                adv = torch.from_numpy(delta_arr[_idx]).to(device).float()
+            elif baseline is not None:
                 _, v_ref, _, _, _ = baseline(s2d, cv, sq, rl_mode=False)
+                adv = r - v_ref.squeeze(-1).float()
             else:
-                v_ref = value
-            adv = r - v_ref.squeeze(-1).float()
+                adv = r - value.squeeze(-1).float()
 
         awr_loss, stats = awr_policy_loss(logits, legal, act, adv, args.beta)
 
