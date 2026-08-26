@@ -82,7 +82,22 @@ def atomic_save(obj, path: str) -> None:
     """
     tmp = f"{path}.tmp"
     torch.save(obj, tmp)
-    os.replace(tmp, path)
+    # 【追加 2026-08-26】Windows の os.replace は、対象を他プロセスが開いていると
+    # PermissionError を投げる (ウイルス対策の走査、こちらのバックアップ用 cp など)。
+    # 2026-08-25 13:48 に実際にこれで学習が落ちた。数日の学習を一度の置換失敗で
+    # 殺す価値は無いので、数回粘ってから諦めて続行する。
+    # tmp を消さないのが要点 — 中身は完成しているので、あとから拾える。
+    # 実際 13:48 に残っていた .tmp は step 278,000 の完全なチェックポイントだった。
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            if attempt == 4:
+                print(f" -> [Warn] {path} の置換に 5 回失敗しました ({exc})。"
+                      f"{tmp} を残して続行します")
+                return
+            time.sleep(2.0)
 
 
 def atomic_write_json(obj, path: str) -> None:
@@ -619,9 +634,35 @@ def train_supervised_multitask(
                 f" -> [Resume] {path_resume} から再開します "
                 f"(step={step:,}, best_val={best_val:.4f})"
             )
+            # 【追加 2026-08-26】重みファイルと best_val の食い違いを直す。
+            # 保存順は path_base -> path_frozen -> path_metrics -> path_resume。
+            # 途中で落ちると「重みは新しいのに best_val は古い」状態になり、
+            # 次にもっと悪い値が出たときに良い重みを上書きしてしまう。
+            # 実際に起きた (step 278,000、val=0.99589 の重みに対し best_val は 0.9963)。
+            # path_metrics は path_base と一緒に書かれるので、そこに真値がある。
+            if os.path.exists(path_metrics):
+                try:
+                    with open(path_metrics, encoding="utf-8") as fh:
+                        disk_best = float(json.load(fh)["val_loss"])
+                    if disk_best < best_val:
+                        print(f" -> [Resume] 重みファイルのほうが良いので best_val を "
+                              f"{best_val:.4f} -> {disk_best:.4f} に合わせます")
+                        best_val = disk_best
+                except Exception:
+                    pass
         except Exception as exc:
-            print(f" -> [Warn] 再開に失敗しました ({type(exc).__name__})。最初から学習します")
-            step, start_epoch = 0, 0
+            # 【重大 2026-08-26】ここで黙って最初からやり直してはいけない。
+            # best_val は inf に初期化され、それを上書きする行は上の try の中にある。
+            # 読み込みに失敗すると best_val は inf のまま step=0 で走り出し、
+            # 最初の検証 (乱数同然の重み、val≒3.5) が 3.5 < inf で「改善」と判定され、
+            # smart_mahjong_base_policy_v3.pth と sl_baseline_frozen.pth を
+            # 乱数で上書きしてしまう。しかも見張り番からは正常に見える
+            # (プロセスは生きていて、チェックポイントも更新され続ける)。
+            # 数十時間の学習が音も無く消えるので、ここは必ず止める。
+            print(f" -> [Fatal] 再開に失敗しました ({type(exc).__name__}: {exc})")
+            print("    読めないまま最初から走ると最良重みを乱数で上書きします。")
+            print("    チェックポイントを調べるか、バックアップから戻してください。")
+            raise
 
     def validate() -> tuple[float, dict]:
         model.eval()
