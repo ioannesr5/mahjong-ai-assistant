@@ -446,6 +446,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 
     result_queue.put(
         {
+            "worker_id": worker_id,
+            "seeds": [_seed_for(i) for i in range(len(ranks))],
             "ranks": ranks,
             "nets": net_points,
             "win_count": win_count,
@@ -457,7 +459,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 
 def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10,
                                  eval_sample=False, danger_lambda: float = 0.0,
-                                 gate: str = "none", seed_base: int | None = None):
+                                 gate: str = "none", seed_base: int | None = None,
+                                 dump_path: str | None = None):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -477,12 +480,18 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     eval_pbar = tqdm(total=num_eval_workers, desc="Aggregating Parallel Evals", leave=False)
 
     all_ranks, all_nets = [], []
+    rows = []
     total_wins, total_deals, total_kyoku = 0, 0, 0
 
     for _ in range(num_eval_workers):
         res = result_queue.get()
         all_ranks.extend(res["ranks"])
         all_nets.extend(res["nets"])
+        # 【対応のある比較のため】どの牌山だったかを種で記録する。
+        # result_queue の到着順は非決定的なので、順位の配列だけでは
+        # モデル間で行を突き合わせられない。種を鍵にすれば突き合わせが確定する。
+        for sd, rk, nt in zip(res.get("seeds", []), res["ranks"], res["nets"]):
+            rows.append((sd, rk, nt))
         total_wins += res["win_count"]
         total_deals += res["deal_in_count"]
         total_kyoku += res["kyoku_count"]
@@ -497,6 +506,14 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     avg_net = np.mean(all_nets)
     win_rate = total_wins / max(1, total_kyoku)
     deal_in_rate = total_deals / max(1, total_kyoku)
+
+    if dump_path:
+        rows.sort(key=lambda r: (r[0] is None, r[0]))
+        with open(dump_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("seed,rank,net\n")
+            for sd, rk, nt in rows:
+                fh.write(f"{sd},{rk},{nt}\n")
+        print(f"[Eval] 半荘ごとの結果を {dump_path} に書いた ({len(rows)} 行)")
 
     return avg_rank, avg_net, win_rate, deal_in_rate
 
@@ -1162,6 +1179,9 @@ if __name__ == "__main__":
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
     ap.add_argument("--eval-only-hanchan", type=int, default=600)
+    ap.add_argument("--eval-dump", metavar="CSV", default=None,
+                    help="半荘ごとの (種, 順位, 収支) を CSV に落とす。"
+                         "同じ --eval-seed の別モデルと種で突き合わせれば対応のある検定ができる。")
     ap.add_argument("--danger-lambda", type=float, default=0.0,
                     help="評価対象の打牌 logit を danger 予測で引く強さ。"
                          "0 なら素の方策。机上では 20 で 2.3%%、50 で 4.8%%、"
@@ -1201,7 +1221,7 @@ if __name__ == "__main__":
         _res = parallel_evaluate_against_sl(
             _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
             eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
-            gate=cli.gate, seed_base=cli.eval_seed)
+            gate=cli.gate, seed_base=cli.eval_seed, dump_path=cli.eval_dump)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)

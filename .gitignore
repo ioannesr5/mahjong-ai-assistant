@@ -122,3 +122,6 @@ broken_run_archive/
 # 空のディレクトリを残さないよう明示しておく。
 experiments/logs/
 *.npy
+
+# 手で取った退避コピー (コミットしない)
+*.bak
