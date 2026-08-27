@@ -99,6 +99,68 @@ class _Seat:
         self.hand_counts = np.zeros(34, dtype=np.int32)
 
 
+def _install_pymahjong_seed_fix() -> bool:
+    """pymahjong の reset が seed を渡せない不具合を差し替える。
+
+    上流の env_pymahjong.py はこう書いている:
+        self.t = pm.Table()
+        if seed is not None:
+            self.t.seed = seed          # <- Table にこの属性は無い
+    Table が持っているのは `set_seed()` メソッドのほう。属性代入なので
+    AttributeError で落ちる (seed を渡さない限り表面化しない)。
+
+    【なぜ直すか】
+    評価の分散はほとんどが配牌の運。同じ種の列で 2 つの方策を戦わせれば
+    その塊を相殺できる (対応のある比較)。600 半荘の SE は 0.0456 で、
+    強弱の分かっているチェックポイント 3 つ (打牌 0.7632/0.7645/0.7674) を
+    戦わせても差は全て 2 SE 未満、区別がつかなかった。物差しがこの粗さでは
+    改善が出ても見えない。
+
+    seed は game_init_with_config より前に置く必要があるので、
+    reset ごと差し替える。
+    """
+    try:
+        import pymahjong.env_pymahjong as _epm
+        import MahjongPyWrapper as _pm
+    except Exception:
+        return False
+    if not hasattr(_pm.Table, "set_seed"):
+        return False
+
+    def _reset(self, *, oya=None, game_wind=None, scores=None, seed=None,
+               kyoutaku=0, honba=0, debug_mode=None):
+        if scores is None:
+            scores = [25000, 25000, 25000, 25000]
+        assert len(scores) == 4, "scores should be a list of length 4"
+        assert isinstance(kyoutaku, int) and isinstance(honba, int)
+        if oya is None:
+            oya = self.game_count % 4
+        assert oya in [0, 1, 2, 3]
+        if game_wind is None:
+            game_wind = "east"
+        assert game_wind in ["east", "south", "west", "north"]
+
+        self.t = _pm.Table()
+        if seed is not None:
+            self.t.set_seed(int(seed))          # <- ここだけが上流との違い
+        if debug_mode is not None:
+            self.t.set_debug_mode(debug_mode)
+        self.t.game_init_with_config(
+            [], scores, kyoutaku, honba,
+            ["east", "south", "west", "north"].index(game_wind), oya,
+        )
+        self.riichi_stage2 = False
+        self.may_riichi_tile_id = None
+        self.game_count += 1
+        self._proceed()
+
+    _epm.MahjongEnv.reset = _reset
+    return True
+
+
+SEED_SUPPORTED = _install_pymahjong_seed_fix()
+
+
 class MultiAgentMahjongEnvWrapper:
     """半荘累計制ラッパー。公開情報を自前で追跡し、SL と同一の抽出器で特徴を作る。"""
 
@@ -106,13 +168,28 @@ class MultiAgentMahjongEnvWrapper:
         self.env = pymahjong.MahjongEnv()
         self.extractor = extractor or MahjongFeatureExtractor256()
         self.shanten_calc = Shanten()
+        self._seed_base = None
         self.reset_hanchan()
 
     # ------------------------------------------------------------------ reset
     def reset(self):
         return self.reset_hanchan()
 
-    def reset_hanchan(self):
+    def reset_hanchan(self, seed: int | None = None):
+        """半荘を初期化する。
+
+        【seed について 2026-08-28】
+        評価の分散はほとんどが配牌の運から来る。同じ種の列で 2 つの方策を
+        戦わせれば、その一部を相殺できる (対応のある比較)。
+        打ち方が分岐すれば以降の牌の流れは変わるので完全には消せないが、
+        配牌という一番大きい塊は揃う。
+
+        なぜ要るか: 600 半荘の SE は 0.0456。強弱が分かっている
+        チェックポイント 3 つ (打牌 0.7632 / 0.7645 / 0.7674) を戦わせても
+        差は全て 2 SE 未満で、区別がつかなかった。この物差しのままでは
+        改善が出ても見えない。
+        """
+        self._seed_base = seed
         self.scores = np.array([25000] * 4, dtype=np.int64)
         self.oya = 0
         self.bakaze = 0  # 0=東, 1=南
@@ -136,12 +213,18 @@ class MultiAgentMahjongEnvWrapper:
         4 家の合計点が保存されず、「平均順位 1.94 なのに平均素点 -355」という
         矛盾した評価値の原因になっていた。
         """
+        # 半荘の種から局ごとの種を導く。局番号を混ぜるので、
+        # 同じ半荘の中で全ての局が同じ配牌になることはない。
+        _kw = {}
+        if getattr(self, "_seed_base", None) is not None:
+            _kw["seed"] = int((self._seed_base * 1000003 + self.kyoku_count * 7919) % (2**31 - 1))
         self.env.reset(
             oya=self.oya,
             game_wind=("east", "south", "west", "north")[self.bakaze],
             scores=[int(s) for s in self.scores],
             honba=self.honba,
             kyoutaku=self.kyotaku,
+            **_kw,
         )
         # GRP 報酬の「局前」側。env.reset に渡した値そのものを保存する。
         self.kyoku_start_state = {

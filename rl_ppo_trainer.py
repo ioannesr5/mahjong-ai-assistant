@@ -339,7 +339,25 @@ class PolicyInferenceWrapper(nn.Module):
 # 4. 独立SL凍結評価モジュール (Independent SL Eval)
 # ==========================================
 def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
-                      danger_lambda: float = 0.0, gate: str = "none"):
+                      danger_lambda: float = 0.0, gate: str = "none",
+                      seed_base: int | None = None):
+    """1 プロセスぶんの評価。
+
+    【seed について 2026-08-28】
+    pymahjong の Table() は既定で乱数を初期化しない。種を渡さない限り
+    **毎回まったく同じ牌山**になる。上流の reset は seed 引数を持つが
+    `self.t.seed = seed` と書かれていて Table にその属性は無く、
+    渡すと AttributeError で落ちる。だから今まで誰も渡しておらず、
+    誰も気づかなかった。
+
+    その結果、これまでの「600 半荘」は同じ配牌を 600 回繰り返していた。
+    局面の空間をほとんど探索しておらず、独立標本として計算した
+    SE = 0.0456 は不確かさを大幅に過小評価していた。
+
+    ここでは半荘ごとに異なる種を与える。種は worker_id と半荘番号から
+    決まるので、**同じ seed_base を使えば別のモデルでも同じ牌の列**になり、
+    対応のある比較ができる (配牌の運を相殺できる)。
+    """
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
 
@@ -369,7 +387,13 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
     ranks, net_points = [], []
     win_count, deal_in_count, kyoku_count = 0, 0, 0
 
-    state_dict, mask, current_player = env.reset_hanchan()
+    def _seed_for(idx: int):
+        if seed_base is None:
+            return None
+        # worker をまたいで一意。同じ seed_base なら別モデルでも同じ列になる。
+        return int(seed_base) + worker_id * 1_000_000 + idx
+
+    state_dict, mask, current_player = env.reset_hanchan(seed=_seed_for(0))
     completed_hanchan = 0
 
     while completed_hanchan < num_hanchan:
@@ -415,7 +439,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
             net_points.append(my_score - 25000)
 
             completed_hanchan += 1
-            next_state_dict, next_mask, next_player = env.reset_hanchan()
+            next_state_dict, next_mask, next_player = env.reset_hanchan(
+                seed=_seed_for(completed_hanchan))
 
         state_dict, mask, current_player = next_state_dict, next_mask, next_player
 
@@ -432,7 +457,7 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 
 def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10,
                                  eval_sample=False, danger_lambda: float = 0.0,
-                                 gate: str = "none"):
+                                 gate: str = "none", seed_base: int | None = None):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -445,7 +470,7 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     for i in range(num_eval_workers):
         p = mp.Process(target=evaluation_worker,
                        args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue,
-                             eval_sample, danger_lambda, gate))
+                             eval_sample, danger_lambda, gate, seed_base))
         p.start()
         workers.append(p)
 
@@ -1141,6 +1166,10 @@ if __name__ == "__main__":
                     help="評価対象の打牌 logit を danger 予測で引く強さ。"
                          "0 なら素の方策。机上では 20 で 2.3%%、50 で 4.8%%、"
                          "100 で 7.8%% の手が変わる")
+    ap.add_argument("--eval-seed", type=int, default=20260828,
+                    help="半荘ごとの牌山の種。同じ値を使えば別モデルでも同じ牌の列に"
+                         "なるので対応のある比較ができる。None にすると従来どおり"
+                         "毎回同じ牌山になる (pymahjong の既定) ので推奨しない")
     ap.add_argument("--gate", choices=["none", "tenpai", "value"], default="none",
                     help="tenpai: lambda に max_i P(他家 i 聴牌) を掛ける (一方向、締めるだけ)。"
                          "value: lambda に tanh(V(s)) を掛ける (双方向、"
@@ -1172,7 +1201,7 @@ if __name__ == "__main__":
         _res = parallel_evaluate_against_sl(
             _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
             eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
-            gate=cli.gate)
+            gate=cli.gate, seed_base=cli.eval_seed)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)
