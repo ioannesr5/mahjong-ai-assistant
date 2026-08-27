@@ -272,19 +272,74 @@ def load_policy_state(path):
 
 
 class PolicyInferenceWrapper(nn.Module):
-    def __init__(self, model):
+    """方策の推論。danger_lambda > 0 なら打牌の logit を危険度で引く。
+
+    【なぜここに入れるか 2026-08-27】
+    評価は worker プロセスに state_dict だけを渡して向こうで組み立て直す。
+    だから外側でモデルを包んでも worker には届かない。補正は
+    この wrapper の中でやるしかない。
+
+    【何をしているか】
+    danger 頭は 102 = 3 家 x 34 牌 で「その牌がその家に刺さる度合い」を出す。
+    牌ごとに 3 家ぶん足したものが「その牌の危険」。それを打牌の logit から
+    lambda 倍だけ引く。つまり pi_new(a|s) ∝ pi_SL(a|s) * exp(-lambda * danger(s,a))。
+
+    事後の結果ではなく **打つ瞬間に分かる予測** で補正するのが要点。
+    delta のような事後指標で重み付けすると結果論になり、AWR 2 ラウンドは
+    それで失敗した。
+    """
+
+    # 【門 (gate) 2026-08-27】lambda を一律にかけると和了率まで落ちる。実測 (lambda=20):
+    #   放銃率 15.66% -> 13.95% (-1.71pt)  だが 和了率 23.37% -> 22.02% (-1.35pt)
+    #   差し引き 平均順位 2.4709 -> 2.52 で悪化した。
+    # 危険を避けること自体は効いているのに、誰も聴牌していない場面でも
+    # 降りてしまうのが損。tenpai 頭 (他家 3 人の聴牌フラグ) で門を作る:
+    #   lambda_eff(s) = lambda_0 * max_i P(他家 i が聴牌)
+    # 聴牌者が居なさそうなら補正は実質 0 になり、方策は素の SL のまま。
+
+    def __init__(self, model, danger_lambda: float = 0.0, gate: str = "none"):
         super().__init__()
         self.model = model
+        self.danger_lambda = float(danger_lambda)
+        self.gate = gate
 
     def forward(self, state_2d, cond_vec, seq_hist):
-        p_out, v_head, _, _, _ = self.model(state_2d, cond_vec, seq_hist, True)
+        p_out, v_head, tenpai, danger, _ = self.model(state_2d, cond_vec, seq_hist, True)
+        if self.danger_lambda > 0.0:
+            d34 = torch.sigmoid(danger.float()).reshape(danger.shape[0], 3, 34).sum(1)
+            lam = torch.full((p_out.shape[0], 1), self.danger_lambda,
+                             device=p_out.device, dtype=p_out.dtype)
+            if self.gate == "tenpai":
+                g = torch.sigmoid(tenpai.float()).max(dim=1, keepdim=True)[0]
+                lam = lam * g.to(p_out.dtype)
+            elif self.gate == "value":
+                # 【双方向 2026-08-27】一方向の lambda は「降りる」しかできない。
+                # danger 補正を 3 通りの強さで測ったところ順位は単調に悪化した
+                # (2.4709 -> 2.52 -> 2.5267 -> 2.65)。放銃率は 15.66% -> 9.14% まで
+                # 下がるのに負ける。麻雀は零和なので、降りているあいだにも
+                # 他家は和了る。守って浮いた点は、攻めずに失う点を埋められない。
+                #
+                # つまり SL の攻守の釣り合いは既に局所最適の近くにあり、
+                # どちら向きであれ一律にずらせば悪くなる。勝つには
+                # **局面によって釣り合いを変える** しかない。
+                #
+                # V(s) は順位点との相関が 0.554 で「今の情勢」を映す。
+                #   V 高い (リードしている) -> lambda 正 -> 締める
+                #   V 低い (負けている)     -> lambda 負 -> 押す
+                # tanh で押し引きの強さを [-1, 1] に収める。
+                lam = lam * torch.tanh(v_head.float().reshape(-1, 1)).to(p_out.dtype)
+            # jit.trace を通すので、索引代入ではなく cat で作る
+            pad = torch.zeros(p_out.shape[0], p_out.shape[1] - 34,
+                              device=p_out.device, dtype=p_out.dtype)
+            p_out = p_out - lam * torch.cat([d34.to(p_out.dtype), pad], dim=1)
         return p_out, v_head
 
 
 # ==========================================
 # 4. 独立SL凍結評価モジュール (Independent SL Eval)
 # ==========================================
-def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False):
+def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
+                      danger_lambda: float = 0.0, gate: str = "none"):
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
 
@@ -298,7 +353,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
     rl_model.eval()
     sl_model.eval()
 
-    rl_wrapper = PolicyInferenceWrapper(rl_model)
+    # 補正は評価対象 (rl 側) だけ。対戦相手の SL 3 席は素のまま。
+    rl_wrapper = PolicyInferenceWrapper(rl_model, danger_lambda, gate)
     sl_wrapper = PolicyInferenceWrapper(sl_model)
 
     dummy_s2d = torch.zeros(1, 256, 4, 9, dtype=torch.float32, device=device)
@@ -375,7 +431,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 
 
 def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10,
-                                 eval_sample=False):
+                                 eval_sample=False, danger_lambda: float = 0.0,
+                                 gate: str = "none"):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -386,7 +443,9 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     workers = []
 
     for i in range(num_eval_workers):
-        p = mp.Process(target=evaluation_worker, args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue, eval_sample))
+        p = mp.Process(target=evaluation_worker,
+                       args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue,
+                             eval_sample, danger_lambda, gate))
         p.start()
         workers.append(p)
 
@@ -1078,6 +1137,14 @@ if __name__ == "__main__":
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
     ap.add_argument("--eval-only-hanchan", type=int, default=600)
+    ap.add_argument("--danger-lambda", type=float, default=0.0,
+                    help="評価対象の打牌 logit を danger 予測で引く強さ。"
+                         "0 なら素の方策。机上では 20 で 2.3%%、50 で 4.8%%、"
+                         "100 で 7.8%% の手が変わる")
+    ap.add_argument("--gate", choices=["none", "tenpai", "value"], default="none",
+                    help="tenpai: lambda に max_i P(他家 i 聴牌) を掛ける (一方向、締めるだけ)。"
+                         "value: lambda に tanh(V(s)) を掛ける (双方向、"
+                         "リード時は締め、劣勢時は押す)")
     # 【メモリ】評価は 10 プロセスが同時に起動し、1 つ約 855MB を一気に確保する。
     # 学習側 (主 5.7GB + 30 worker 1.7GB) が常駐したままなので、
     # 32GB 機では空きが 2GB を切り、VSCode の描画プロセスが OOM で落ちた
@@ -1104,7 +1171,8 @@ if __name__ == "__main__":
               f"  ({'サンプリング' if cli.eval_sample else '貪欲'}手番)")
         _res = parallel_evaluate_against_sl(
             _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
-            eval_sample=cli.eval_sample)
+            eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
+            gate=cli.gate)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)
