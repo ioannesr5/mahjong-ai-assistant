@@ -366,11 +366,53 @@ class PolicyInferenceWrapper(nn.Module):
 # ==========================================
 # 4. 独立SL凍結評価モジュール (Independent SL Eval)
 # ==========================================
+_ORACLE_HONOR = {"1z": "E", "2z": "S", "3z": "W", "4z": "N",
+                 "5z": "P", "6z": "F", "7z": "C"}
+_ORACLE_RED = {"0m": "5mr", "0p": "5pr", "0s": "5sr"}
+
+
+def _tile_to_mjai(tile):
+    '''Table の牌 (天鳳表記) を mjai 表記に直す。
+
+    engine は 2z / 0s のように書くが、waits_of_hand が食うのは S / 5sr の側。
+    p0 について tiles_from_obs と突き合わせて 73/73 一致を確認済み。
+    '''
+    s = tile.to_string()
+    if isinstance(s, (bytes, bytearray)):
+        s = s.decode()
+    return _ORACLE_HONOR.get(s) or _ORACLE_RED.get(s) or s
+
+
+def _true_danger34(env, shanten_calc):
+    '''他家 3 人の手牌から、牌ごとの真の危険度 (34) を作る。
+
+    定義は mjai_parser._oracle_labels と同一:
+      危険度 = 待ち牌 x (立直 1.0 / 非立直 0.6) を 3 家ぶん合計。
+    danger 頭が学習しているラベルそのものなので、これが「その頭の上界」になる。
+
+    【なぜ get_obs を使わないか】pymahjong の get_obs は手番の家しか許さない
+    (ValueError を投げる)。他家の手牌は Table から直に読む。
+    '''
+    from mjai_parser import waits_of_hand
+
+    d = np.zeros(34, dtype=np.float32)
+    players = env.env.t.players
+    for rel in (1, 2, 3):
+        seat = rel % 4
+        hand = [_tile_to_mjai(x) for x in players[seat].hand]
+        melds = [list(m) for m in env.seats[seat].melds]
+        w = waits_of_hand(shanten_calc, hand, melds)
+        if w.any():
+            d += w * (1.0 if env.seats[seat].is_riichi else 0.6)
+    return d
+
+
 def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
                       danger_lambda: float = 0.0, gate: str = "none",
                       seed_base: int | None = None,
                       riichi_bias: float = 0.0, call_bias: float = 0.0,
-                      gate_threshold: float = 0.5):
+                      gate_threshold: float = 0.5,
+                      oracle_danger_lambda: float = 0.0):
     """1 プロセスぶんの評価。
 
     【seed について 2026-08-28】
@@ -393,6 +435,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 
     env = MultiAgentMahjongEnvWrapper()
     device = torch.device("cpu")
+    from mahjong.shanten import Shanten
+    _shanten_for_oracle = Shanten()
 
     rl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
     sl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
@@ -436,6 +480,14 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
         with torch.no_grad():
             if current_player == 0:
                 p_out, _ = traced_rl(s_2d, c_vec, seq_h)
+                if oracle_danger_lambda > 0.0:
+                    # 【上界の測定】頭の予測ではなく真の危険度で引く。
+                    # 赤 5 (34..36) は 5m/5p/5s (4/13/22) の危険度を写す。
+                    _d = _true_danger34(env, _shanten_for_oracle)
+                    _corr = np.zeros(p_out.shape[1], dtype=np.float32)
+                    _corr[:34] = _d
+                    _corr[34], _corr[35], _corr[36] = _d[4], _d[13], _d[22]
+                    p_out = p_out - oracle_danger_lambda * torch.from_numpy(_corr).unsqueeze(0)
             else:
                 p_out, _ = opp_models[current_player - 1](s_2d, c_vec, seq_h)
 
@@ -493,7 +545,8 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
                                  gate: str = "none", seed_base: int | None = None,
                                  dump_path: str | None = None,
                                  riichi_bias: float = 0.0, call_bias: float = 0.0,
-                                 gate_threshold: float = 0.5):
+                                 gate_threshold: float = 0.5,
+                                 oracle_danger_lambda: float = 0.0):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -507,7 +560,8 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
         p = mp.Process(target=evaluation_worker,
                        args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue,
                              eval_sample, danger_lambda, gate, seed_base,
-                             riichi_bias, call_bias, gate_threshold))
+                             riichi_bias, call_bias, gate_threshold,
+                             oracle_danger_lambda))
         p.start()
         workers.append(p)
 
@@ -1213,6 +1267,11 @@ if __name__ == "__main__":
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
     ap.add_argument("--eval-only-hanchan", type=int, default=600)
+    ap.add_argument("--oracle-danger-lambda", type=float, default=0.0,
+                    help="danger 頭の予測ではなく **真の危険度** で logit を引く。"
+                         "この 1 信号の上界を測るためのもので、打ち手としては反則。"
+                         "真値は 1 家あたり 0.6/1.0 なので予測側とは量綱が約 1000 倍違う。"
+                         "効かせたい範囲は 0.2 〜 3。")
     ap.add_argument("--gate-threshold", type=float, default=0.5,
                     help="--gate turn_hard のとき、補正が効き始める進行度。"
                          "進行度 = 1 - tiles_left/70 で、局の初めが 0、流局が 1。")
@@ -1266,7 +1325,8 @@ if __name__ == "__main__":
             eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
             gate=cli.gate, seed_base=cli.eval_seed, dump_path=cli.eval_dump,
             riichi_bias=cli.riichi_bias, call_bias=cli.call_bias,
-            gate_threshold=cli.gate_threshold)
+            gate_threshold=cli.gate_threshold,
+            oracle_danger_lambda=cli.oracle_danger_lambda)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)
