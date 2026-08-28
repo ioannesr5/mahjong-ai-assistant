@@ -106,8 +106,9 @@ ehthumbs.db
 Thumbs.db
 Desktop.ini
 $RECYCLE.BIN/
-# 打ち切った経路の重み・状態。検証用に残してあるが履歴には入れない。
-# (2026-08-28 に broken_run_archive/ と checkpoints/archive/ をここに集約した)
+# 打ち切った経路の重みは 2026-08-28 に削除した (7.4 GB 回収)。
+# 文字の記録だけ logs/closed_paths/ に残してある。
+# 再び退避場所を作るときのために規則は残す。
 archive/
 
 # ==========================================
