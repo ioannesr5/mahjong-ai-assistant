@@ -22,6 +22,7 @@ import csv
 import glob
 import math
 import os
+import sys
 
 import numpy as np
 
@@ -39,6 +40,12 @@ def two_sided_p(z: float) -> float:
 
 
 def main() -> None:
+    # ログにリダイレクトされると Windows の既定符号化 (cp932) になり
+    # 日本語が落ちるので明示する。
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--prefix", default="dump_",
                     help="突き合わせる CSV の接頭辞。段ごとに分けるため")
