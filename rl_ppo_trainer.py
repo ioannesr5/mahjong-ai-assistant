@@ -297,11 +297,20 @@ class PolicyInferenceWrapper(nn.Module):
     #   lambda_eff(s) = lambda_0 * max_i P(他家 i が聴牌)
     # 聴牌者が居なさそうなら補正は実質 0 になり、方策は素の SL のまま。
 
-    def __init__(self, model, danger_lambda: float = 0.0, gate: str = "none"):
+    def __init__(self, model, danger_lambda: float = 0.0, gate: str = "none",
+                 riichi_bias: float = 0.0, call_bias: float = 0.0):
         super().__init__()
         self.model = model
         self.danger_lambda = float(danger_lambda)
         self.gate = gate
+        # 定数の偏りは 54 次元の buffer 1 本にまとめる。jit.trace を通すので
+        # 索引代入ではなく、作り置きしたベクトルを足す形にする。
+        bias = torch.zeros(A.N_ACTIONS, dtype=torch.float32)
+        bias[A.RIICHI] = float(riichi_bias)
+        for i in range(A.CHI_START, A.KAN_END):
+            bias[i] = float(call_bias)
+        self.register_buffer("action_bias", bias)
+        self.has_bias = bool(riichi_bias != 0.0 or call_bias != 0.0)
 
     def forward(self, state_2d, cond_vec, seq_hist):
         p_out, v_head, tenpai, danger, _ = self.model(state_2d, cond_vec, seq_hist, True)
@@ -328,10 +337,18 @@ class PolicyInferenceWrapper(nn.Module):
                 #   V 低い (負けている)     -> lambda 負 -> 押す
                 # tanh で押し引きの強さを [-1, 1] に収める。
                 lam = lam * torch.tanh(v_head.float().reshape(-1, 1)).to(p_out.dtype)
+            # 【赤 5 の抜けを直す 2026-08-28】34..36 は DISCARD_RED_5M/5P/5S で、
+            # 牌としては 5m/5p/5s (index 4/13/22)。ここを 0 で埋めていたため
+            # 赤 5 を切るときだけ danger 罰が掛からず、補正が赤 5 を切る方向に
+            # わずかに偏っていた。同じ牌の危険度を写す。
+            d34 = d34.to(p_out.dtype)
+            red = torch.stack([d34[:, 4], d34[:, 13], d34[:, 22]], dim=1)
             # jit.trace を通すので、索引代入ではなく cat で作る
-            pad = torch.zeros(p_out.shape[0], p_out.shape[1] - 34,
+            pad = torch.zeros(p_out.shape[0], p_out.shape[1] - 37,
                               device=p_out.device, dtype=p_out.dtype)
-            p_out = p_out - lam * torch.cat([d34.to(p_out.dtype), pad], dim=1)
+            p_out = p_out - lam * torch.cat([d34, red, pad], dim=1)
+        if self.has_bias:
+            p_out = p_out + self.action_bias.to(p_out.dtype)
         return p_out, v_head
 
 
@@ -340,7 +357,8 @@ class PolicyInferenceWrapper(nn.Module):
 # ==========================================
 def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
                       danger_lambda: float = 0.0, gate: str = "none",
-                      seed_base: int | None = None):
+                      seed_base: int | None = None,
+                      riichi_bias: float = 0.0, call_bias: float = 0.0):
     """1 プロセスぶんの評価。
 
     【seed について 2026-08-28】
@@ -372,7 +390,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
     sl_model.eval()
 
     # 補正は評価対象 (rl 側) だけ。対戦相手の SL 3 席は素のまま。
-    rl_wrapper = PolicyInferenceWrapper(rl_model, danger_lambda, gate)
+    rl_wrapper = PolicyInferenceWrapper(rl_model, danger_lambda, gate,
+                                       riichi_bias, call_bias)
     sl_wrapper = PolicyInferenceWrapper(sl_model)
 
     dummy_s2d = torch.zeros(1, 256, 4, 9, dtype=torch.float32, device=device)
@@ -460,7 +479,8 @@ def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_s
 def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eval_workers=10,
                                  eval_sample=False, danger_lambda: float = 0.0,
                                  gate: str = "none", seed_base: int | None = None,
-                                 dump_path: str | None = None):
+                                 dump_path: str | None = None,
+                                 riichi_bias: float = 0.0, call_bias: float = 0.0):
     print(f"\n[Eval] 並列評価モジュールを起動: 総目標 {total_hanchan} 半荘 ({num_eval_workers} プロセスで分散実行)")
 
     rl_sd = {k: v.cpu() for k, v in rl_model.state_dict().items()}
@@ -473,7 +493,8 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     for i in range(num_eval_workers):
         p = mp.Process(target=evaluation_worker,
                        args=(i, rl_sd, sl_sd, hanchan_per_worker, result_queue,
-                             eval_sample, danger_lambda, gate, seed_base))
+                             eval_sample, danger_lambda, gate, seed_base,
+                             riichi_bias, call_bias))
         p.start()
         workers.append(p)
 
@@ -1179,6 +1200,12 @@ if __name__ == "__main__":
                     help="このチェックポイントを SL ベースラインと対局させ、平均順位を出して終了する。"
                          " 500 反復待たずに強さを測るため")
     ap.add_argument("--eval-only-hanchan", type=int, default=600)
+    ap.add_argument("--riichi-bias", type=float, default=0.0,
+                    help="立直宣言 (action 48) の logit に足す定数。"
+                         "正なら立直しやすく、負ならしにくくなる。")
+    ap.add_argument("--call-bias", type=float, default=0.0,
+                    help="鳴き (chi/pon/kan) の logit に足す定数。"
+                         "正なら鳴きやすく、負ならしにくくなる。")
     ap.add_argument("--eval-dump", metavar="CSV", default=None,
                     help="半荘ごとの (種, 順位, 収支) を CSV に落とす。"
                          "同じ --eval-seed の別モデルと種で突き合わせれば対応のある検定ができる。")
@@ -1221,7 +1248,8 @@ if __name__ == "__main__":
         _res = parallel_evaluate_against_sl(
             _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
             eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
-            gate=cli.gate, seed_base=cli.eval_seed, dump_path=cli.eval_dump)
+            gate=cli.gate, seed_base=cli.eval_seed, dump_path=cli.eval_dump,
+            riichi_bias=cli.riichi_bias, call_bias=cli.call_bias)
         print(f"[Eval-only] 結果: {_res}")
         print("  平均順位 2.50 が互角。2.50 未満なら PPO 側が強い")
         raise SystemExit(0)
