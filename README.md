@@ -1,5 +1,23 @@
 # 🀄 SmartMahjong AI (V2)
 
+> ⚠️ **本 README 是项目早期的介绍文,部分内容与实测不符。**
+> 「三阶段课程 PPO」**不成立** —— 12 组单变量对照中一次也没能超过 SL 的平均顺位 2.50。
+> 牌谱不是「约 33 万局」,实测 **184,425 局**;产出是 **v3** 不是 v2。
+> **现状与已确立的事实请看 [`项目全览.md`](项目全览.md)。**
+>
+> ⚠️ **This README is an early pitch and partly contradicts what was measured.**
+> The "3-phase curriculum PPO" **does not work** — none of 12 controlled comparisons
+> beat the SL baseline of 2.50 average placement. The corpus is **184,425 games**,
+> not "~330k"; the artifact is **v3**, not v2.
+> **See [`项目全览.md`](项目全览.md) for the current state.**
+>
+> ⚠️ **この README は初期の紹介文で、実測と食い違う箇所があります。**
+> 「3 段階カリキュラム PPO」は**成立していません** (12 組の対照で 1 度も 2.50 を越えず)。
+> 牌譜は実測 **184,425 局**、産物は **v3** です。
+> **現状は [`项目全览.md`](项目全览.md) を参照してください。**
+
+---
+
 [**简体中文**](#-简体中文) | [**English**](#-english) | [**日本語**](#-日本語)
 
 ---
