@@ -138,8 +138,8 @@ def main() -> None:
         n_p = (1.96 * psd / target) ** 2
         print(f"  {target:>5} 点の差を 5% 水準で拾う: 独立 {n_i:9,.0f} 本 / 対応あり {n_p:9,.0f} 本")
     pr = np.array(policy_ranks)
-    print(f"
-  方策の第 1 候補の順位 (展開の平均収支で): 平均 {pr.mean():.2f} / {cli.candidates}"
+    print("")
+    print(f"  方策の第 1 候補の順位 (展開の平均収支で): 平均 {pr.mean():.2f} / {cli.candidates}"
           f"   偶然なら {(cli.candidates+1)/2:.2f}")
     print(f"    内訳 " + "  ".join(f"{k}位 {int((pr==k).sum())}" for k in range(1, cli.candidates+1)))
 
