@@ -85,8 +85,11 @@ def main() -> None:
     # --- 協議による判定 ---
     want_neg = cli.expect == "better"
     c1 = verdict["p"] < P_MAX
-    c2 = len(per_block) >= 2 and all(x < 0 for x in per_block) or \
-         len(per_block) >= 2 and all(x > 0 for x in per_block)
+    # 「2 つの牌山で符号が一致」。and/or の優先順位に頼らず明示的に書く。
+    # 判定規則は読んで一意でなければならない。
+    c2 = len(per_block) >= 2 and (
+        all(x < 0 for x in per_block) or all(x > 0 for x in per_block)
+    )
     c3 = abs(verdict["m"]) >= EFFECT_MIN
     c4 = (verdict["m"] < 0) == want_neg
 
