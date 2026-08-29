@@ -383,6 +383,22 @@ def _tile_to_mjai(tile):
     return _ORACLE_HONOR.get(s) or _ORACLE_RED.get(s) or s
 
 
+# 【オラクルの劣化 2026-08-30】既定の 1.0 では劣化しない (従来と完全に同じ)。
+# ORACLE_DEGRADE_KEEP=0.6 なら、各聴牌者の待ちを 40% の確率で
+# 同じ枚数の無関係な牌に差し替える。AUC はおよそ 0.5 + 0.5*keep になる。
+_ORACLE_KEEP = float(os.environ.get("ORACLE_DEGRADE_KEEP", "1.0"))
+_ORACLE_RNG = None
+
+
+def _degrade_waits(w, rng):
+    """待ちの枚数を保ったまま、無関係な牌に移す。分布の形を壊さないため。"""
+    k = int(w.sum())
+    out = np.zeros(34, dtype=w.dtype)
+    if k > 0:
+        out[rng.choice(34, size=min(k, 34), replace=False)] = 1.0
+    return out
+
+
 def _true_danger34(env, shanten_calc):
     '''他家 3 人の手牌から、牌ごとの真の危険度 (34) を作る。
 
@@ -416,6 +432,9 @@ def _true_danger34(env, shanten_calc):
         except Exception:
             continue
         if w.any():
+            if _ORACLE_KEEP < 1.0 and _ORACLE_RNG is not None:
+                if _ORACLE_RNG.random() > _ORACLE_KEEP:
+                    w = _degrade_waits(w, _ORACLE_RNG)
             d += w * (1.0 if env.seats[seat].is_riichi else 0.6)
     return d
 
@@ -478,6 +497,10 @@ def _evaluation_worker_impl(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, 
     device = torch.device("cpu")
     from mahjong.shanten import Shanten
     _shanten_for_oracle = Shanten()
+    # 劣化の乱数は worker_id だけで決める。pid を使うと走るたびに変わって
+    # 対応のある比較ができなくなる。
+    if _ORACLE_KEEP < 1.0:
+        globals()["_ORACLE_RNG"] = np.random.default_rng(970000 + worker_id)
 
     rl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
     sl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
