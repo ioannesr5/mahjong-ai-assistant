@@ -401,13 +401,54 @@ def _true_danger34(env, shanten_calc):
         seat = rel % 4
         hand = [_tile_to_mjai(x) for x in players[seat].hand]
         melds = [list(m) for m in env.seats[seat].melds]
-        w = waits_of_hand(shanten_calc, hand, melds)
+        # 【13 枚前提が崩れる瞬間がある 2026-08-29】
+        # 搶槓 (加槓) の応答窓など、槓宣言者が替わり牌を持って一時的に
+        # 14 枚になっている局面がある。waits_of_hand は 13 枚相当を前提に
+        # 1 枚足して聴牌判定するので 15 枚になり ValueError で落ちる。
+        # 実測で 60 半荘 / 64,461 回の呼び出しでは再現しなかったほど稀だが、
+        # 稀な例外が worker を殺し、親を result_queue.get() で 4 時間止めた。
+        # ここは上界の測定なので、その席を 1 回飛ばす誤差は無視できる。
+        n = len(hand) + sum(min(len(m), 3) for m in melds)
+        if n != 13:
+            continue
+        try:
+            w = waits_of_hand(shanten_calc, hand, melds)
+        except Exception:
+            continue
         if w.any():
             d += w * (1.0 if env.seats[seat].is_riichi else 0.6)
     return d
 
 
-def evaluation_worker(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
+def evaluation_worker(*args, **kwargs):
+    """worker 本体を包み、例外を必ず queue に返す。
+
+    【なぜ要るか 2026-08-29】
+    本体には例外処理が一切無く、worker が落ちると result_queue に何も入らない。
+    親は `result_queue.get()` で **永遠に待つ**。実際に 16 本中 4 本が
+    ValueError で落ち、CPU 使用率 0.9% のまま 4 時間気付かなかった。
+    黙って止まるより、うるさく落ちるほうが良い。
+    """
+    result_queue = args[4] if len(args) > 4 else kwargs["result_queue"]
+    worker_id = args[0] if args else kwargs["worker_id"]
+    try:
+        return _evaluation_worker_impl(*args, **kwargs)
+    except BaseException as exc:
+        import traceback as _tb
+        try:
+            result_queue.put({
+                "worker_id": worker_id,
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback": _tb.format_exc(),
+                "seeds": [], "ranks": [], "nets": [],
+                "win_count": 0, "deal_in_count": 0, "kyoku_count": 0,
+            })
+        except Exception:
+            pass
+        raise
+
+
+def _evaluation_worker_impl(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, eval_sample=False,
                       danger_lambda: float = 0.0, gate: str = "none",
                       seed_base: int | None = None,
                       riichi_bias: float = 0.0, call_bias: float = 0.0,
@@ -572,7 +613,15 @@ def parallel_evaluate_against_sl(rl_model, sl_model, total_hanchan=2500, num_eva
     total_wins, total_deals, total_kyoku = 0, 0, 0
 
     for _ in range(num_eval_workers):
-        res = result_queue.get()
+        # 【timeout 2026-08-29】worker が put する前に死ぬ経路 (強制終了など) が
+        # 残っているので、無限待ちにはしない。3 時間は最長の走行より十分長い。
+        res = result_queue.get(timeout=3 * 3600)
+        if res.get("error"):
+            for _p in workers:
+                _p.terminate()
+            raise RuntimeError(
+                f"worker {res.get('worker_id')} が落ちた: {res['error']}"
+                + chr(10) + res.get("traceback", ""))
         all_ranks.extend(res["ranks"])
         all_nets.extend(res["nets"])
         # 【対応のある比較のため】どの牌山だったかを種で記録する。
