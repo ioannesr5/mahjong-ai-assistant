@@ -85,6 +85,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--before", required=True)
     ap.add_argument("--after", required=True)
+    ap.add_argument("--allow", help="承認済みの差異表。1 行に 原文<TAB>訳文")
     cli = ap.parse_args()
 
     A = io.open(cli.before, encoding="utf-8").read()
@@ -95,7 +96,19 @@ def main() -> None:
     print("-" * 60)
     ok &= report("数値", numbers(A), numbers(B))
     ok &= report("コードブロック", code_blocks(A), code_blocks(B))
-    ok &= report("行内 code", inline_code(A), inline_code(B))
+    # 行内 code は原則そのまま。ただし作者が書いた式の説明だけは訳す必要が
+    # あるので、**明示的に承認した差異** だけを許す。無視ではなく宣言。
+    ia = inline_code(A)
+    if cli.allow:
+        table = {}
+        for line in io.open(cli.allow, encoding="utf-8"):
+            if line.strip() and chr(9) in line:
+                k, v = line.rstrip(chr(10)).split(chr(9), 1)
+                table[k] = v
+        hit = sum(1 for x in ia if x in table)
+        ia = [table.get(x, x) for x in ia]
+        print(f"  --   承認済みの行内 code 差異を {hit} 件適用した")
+    ok &= report("行内 code", ia, inline_code(B))
     ok &= report("見出し", headings(A), headings(B))
     ra, rb = table_rows(A), table_rows(B)
     if ra == rb:
