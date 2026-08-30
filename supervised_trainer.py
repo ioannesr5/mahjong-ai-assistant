@@ -267,7 +267,9 @@ class MahjongSupervisedDataset(Dataset):
         tenpai = torch.from_numpy(f["target_tenpai"][idx].astype(np.float32))
         danger = torch.from_numpy(f["target_danger"][idx].astype(np.float32))
         waits = torch.from_numpy(f["target_waits"][idx].astype(np.float32))
-        dealin = (torch.from_numpy(f["target_dealin_pt"][idx].astype(np.float32))
+        # h5 には 100 点単位の int16 で入っている。ここで点に戻す。
+        dealin = (torch.from_numpy(
+                      f["target_dealin_pt"][idx].astype(np.float32) * 100.0)
                   if self.has_dealin else torch.zeros(102))
         outcome = int(f["target_kyoku_outcome"][idx]) if self.has_outcome else 3
 

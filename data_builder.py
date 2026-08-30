@@ -69,9 +69,11 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "target_score_final": ((), "float32"),  # 終局順位点 (ウマ) = 本来の目的関数
     "target_tenpai": ((3,), "float32"),
     "target_danger": ((102,), "float32"),
-    # 第二十九章 第 3 項。放銃したときに払う点数 (点)。役無しは 0。
-    # float16 だと 8000 点台の刻みが粗くなるので float32 のままにする。
-    "target_dealin_pt": ((102,), "float32"),
+    # 第二十九章 第 3 項。放銃したときに払う点数を **100 点単位の int16** で持つ。
+    # 点数は必ず 100 の倍数で最大 32,000 なので、100 で割れば 320 以下に収まり
+    # int16 で厳密に表せる。float32 だと 1 サンプル 408 バイト増えるところを半分にできる。
+    # (float16 は 2048 を超えると刻みが 2 以上になり、満貫以上を正しく持てない)
+    "target_dealin_pt": ((102,), "int16"),
     # 第二十九章 第 5 項。局の結末 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局
     "target_kyoku_outcome": ((), "int8"),
     # 第二十九章 第 4 項。**書くだけで学習には使わない** (第四十三章)。
@@ -116,7 +118,8 @@ def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
         "target_score_final": np.array([s.score_final for s in samples], dtype=np.float32),
         "target_tenpai": np.stack([s.tenpai for s in samples]).astype(np.float32),
         "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
-        "target_dealin_pt": np.stack([s.dealin_pt for s in samples]).astype(np.float32),
+        "target_dealin_pt": np.rint(
+            np.stack([s.dealin_pt for s in samples]) / 100.0).astype(np.int16),
         "target_kyoku_outcome": np.array([s.kyoku_outcome for s in samples], dtype=np.int8),
         "actor_skill": np.array([s.actor_skill for s in samples], dtype=np.float32),
         "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
