@@ -271,6 +271,15 @@ def load_policy_state(path):
 
 
 
+# 【danger を尖らせる 2026-08-30】既定の 0 では何も起きない (従来と同じ)。
+# DANGER_SHARPEN_K=8 なら、聴牌と判定された家について danger 上位 8 牌を
+# DANGER_SHARPEN_VAL (既定 0.8) に立て、残りを 0 にする。
+# 第十段の結論: 順位を決めているのは AUC ではなく分布の形である。
+_SHARPEN_K = int(os.environ.get("DANGER_SHARPEN_K", "0"))
+_SHARPEN_VAL = float(os.environ.get("DANGER_SHARPEN_VAL", "0.8"))
+_SHARPEN_TENPAI_TH = float(os.environ.get("DANGER_SHARPEN_TENPAI_TH", "0.5"))
+
+
 class PolicyInferenceWrapper(nn.Module):
     """方策の推論。danger_lambda > 0 なら打牌の logit を危険度で引く。
 
@@ -317,7 +326,17 @@ class PolicyInferenceWrapper(nn.Module):
     def forward(self, state_2d, cond_vec, seq_hist):
         p_out, v_head, tenpai, danger, _ = self.model(state_2d, cond_vec, seq_hist, True)
         if self.danger_lambda > 0.0:
-            d34 = torch.sigmoid(danger.float()).reshape(danger.shape[0], 3, 34).sum(1)
+            if _SHARPEN_K > 0:
+                # 順序は頭のものを使い、形だけオラクル風 (疎で確信がある) にする。
+                # jit.trace を通すので topk と scatter で書く (索引代入は不可)。
+                _d3 = torch.sigmoid(danger.float()).reshape(danger.shape[0], 3, 34)
+                _tp3 = torch.sigmoid(tenpai.float())
+                _, _ti = torch.topk(_d3, _SHARPEN_K, dim=2)
+                _m = torch.zeros_like(_d3).scatter(2, _ti, 1.0)
+                _g = (_tp3 > _SHARPEN_TENPAI_TH).to(_d3.dtype).unsqueeze(2)
+                d34 = (_m * _g * _SHARPEN_VAL).sum(1)
+            else:
+                d34 = torch.sigmoid(danger.float()).reshape(danger.shape[0], 3, 34).sum(1)
             lam = torch.full((p_out.shape[0], 1), self.danger_lambda,
                              device=p_out.device, dtype=p_out.dtype)
             if self.gate == "tenpai":
