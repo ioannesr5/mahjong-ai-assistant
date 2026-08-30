@@ -108,6 +108,9 @@ class MahjongBeliefCrossAttention(nn.Module):
 # 価値ヘッドを 4 way の順位分布にしたとき、期待値に戻すのに使う。
 PLACEMENT_POINTS = (1.2, 0.3, -0.1, -1.8)
 
+# 赤 5 の牌 id。5m=4, 5p=13, 5s=22。actions.py の 34..36 に対応する。
+RED5_TILE_IDS = (4, 13, 22)
+
 
 class SmartMahjongMultiTaskNet(nn.Module):
     """
@@ -125,9 +128,11 @@ class SmartMahjongMultiTaskNet(nn.Module):
     """
 
     def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
-                 dropout_p=0.30, value_classes=1):
+                 dropout_p=0.30, value_classes=1, spatial_heads=False,
+                 spatial_ctx=64, spatial_width=64):
         super().__init__()
         self.value_classes = value_classes
+        self.spatial_heads = spatial_heads
         self.conv_init = nn.Conv2d(input_channels, 256, kernel_size=3, padding=1, bias=False)
         self.bn_init = nn.BatchNorm2d(256)
         self.res_blocks = nn.ModuleList(
@@ -141,7 +146,6 @@ class SmartMahjongMultiTaskNet(nn.Module):
             nn.Linear(1024, 1024), nn.LayerNorm(1024), nn.ReLU(inplace=True), nn.Dropout(p=dropout_p)
         )
 
-        self.policy_out = nn.Linear(1024, 54)
         self.value_head = nn.Linear(1024, value_classes)
 
         def build_aux_mlp(in_dim, out_dim):
@@ -149,9 +153,53 @@ class SmartMahjongMultiTaskNet(nn.Module):
                 nn.Linear(in_dim, 256), nn.LayerNorm(256), nn.ReLU(inplace=True), nn.Linear(256, out_dim)
             )
 
-        self.aux_tenpai = build_aux_mlp(1024, 3)
-        self.aux_danger = build_aux_mlp(1024, 102)
-        self.aux_waits = build_aux_mlp(1024, 102)
+        self.aux_tenpai = build_aux_mlp(1024, 3)      # 牌に紐付かないので常に MLP
+
+        if not spatial_heads:
+            self.policy_out = nn.Linear(1024, 54)
+            self.aux_danger = build_aux_mlp(1024, 102)
+            self.aux_waits = build_aux_mlp(1024, 102)
+        else:
+            # 【第二十九章 第 1 項 = 逐牌の空間ヘッド 2026-08-31】
+            #
+            # 従来は (256,4,9) を flatten して 9216 -> 1024 に潰したあと、
+            # 線形層で 34 牌ぶんの出力を **作り直して** いた。
+            # だが 4x9 の 36 マスのうち 34 マスがそのまま 34 種の牌である
+            # (feature_extractor が (256,34) を (256,36) にパディングして
+            #  (256,4,9) に reshape している)。
+            # 打牌 logit も danger も waits も逐牌の量なので、位置を潰してから
+            # 作り直すのは明らかな不整合。AlphaZero 系の方策ヘッドが 1x1 conv を
+            # 使うのと同じ理屈で、ここは畳み込みで出すのが素直。
+            #
+            # 【大域文脈を混ぜる理由】捨て牌の系列は seq_encoder -> cross_attention
+            # を通って **hidden にしか入っていない**。trunk の特徴地図だけを見る頭は
+            # 筋・振聴・一発といった系列由来の情報を失う。
+            # 第十三段でこれを凍結 trunk 上で測ったところ、
+            #   B (地図だけの 1x1 conv)      p@1 0.1254
+            #   C (地図 + hidden の大域条件) p@1 0.1340
+            # と、大域を混ぜたほうが明確に良かった。ほぼ無料なので必ず混ぜる。
+            #
+            # 【1 層でなく 2 層にする理由】第十三段で、凍結 trunk の上では
+            # 線形な 1x1 conv は MLP 頭に届かなかった。再学習では trunk 側が
+            # 適応するので事情は変わるが、64 幅の中間層は 2 万パラメータ程度で
+            # ほぼ無料なので、頭が弱すぎる側の失敗を潰しておく。
+            #
+            # 【FLOPs】36 マス x (320->64->3) ≒ 74k MAC に対し、
+            # 従来の MLP は 1024*256 + 256*102 ≒ 288k MAC。**むしろ減る**。
+            self.tile_ctx = nn.Linear(1024, spatial_ctx)
+            cin = 256 + spatial_ctx
+
+            def build_tile_head(out_ch):
+                return nn.Sequential(
+                    nn.Conv2d(cin, spatial_width, 1), nn.ReLU(inplace=True),
+                    nn.Conv2d(spatial_width, out_ch, 1),
+                )
+
+            # ch0 = 34 種の打牌、ch1 = 赤 5 の 3 手 (5m/5p/5s の位置だけ読む)
+            self.policy_tile = build_tile_head(2)
+            self.policy_other = nn.Linear(1024, 17)    # 鳴き/立直/和了/pass
+            self.aux_danger = build_tile_head(3)       # 3 家 x 34 = 102
+            self.aux_waits = build_tile_head(3)
 
     def forward(self, state_2d, cond_vec, seq_hist, rl_mode=False):
         out = F.relu(self.bn_init(self.conv_init(state_2d)))
@@ -164,19 +212,37 @@ class SmartMahjongMultiTaskNet(nn.Module):
         fused = self.cross_attention(cnn_query, seq_kv)
         hidden = self.fusion_fc(fused)
 
-        p_out = self.policy_out(hidden).to(torch.float32)
         v_head = self.value_head(hidden).to(torch.float32)
-
-        if rl_mode:
-            hidden_aux = hidden.detach()
-        else:
-            hidden_aux = hidden
-
+        hidden_aux = hidden.detach() if rl_mode else hidden
         aux_t = self.aux_tenpai(hidden_aux).to(torch.float32)
-        aux_d = self.aux_danger(hidden_aux).to(torch.float32)
-        aux_w = self.aux_waits(hidden_aux).to(torch.float32)
 
-        return p_out, v_head, aux_t, aux_d, aux_w
+        if not self.spatial_heads:
+            p_out = self.policy_out(hidden).to(torch.float32)
+            aux_d = self.aux_danger(hidden_aux).to(torch.float32)
+            aux_w = self.aux_waits(hidden_aux).to(torch.float32)
+            return p_out, v_head, aux_t, aux_d, aux_w
+
+        # --- 逐牌の空間ヘッド ---------------------------------------------
+        # 大域文脈 (系列を含む) を全マスに配ってから畳み込む。
+        b = out.size(0)
+        g = self.tile_ctx(hidden)[:, :, None, None].expand(-1, -1, 4, 9)
+        feat = torch.cat([out, g], dim=1)
+
+        pt = self.policy_tile(feat).reshape(b, 2, 36)
+        # 牌 id i は平坦化して i 番目。末尾 2 マスは常にパディングなので捨てる。
+        p_tile = pt[:, 0, :34]
+        p_red = pt[:, 1, list(RED5_TILE_IDS)]          # 5m / 5p / 5s の位置だけ
+        p_out = torch.cat(
+            [p_tile, p_red, self.policy_other(hidden)], dim=1
+        ).to(torch.float32)
+
+        # 補助頭は rl_mode で幹を切る。地図側も切らないと切り離しにならない。
+        out_aux = out.detach() if rl_mode else out
+        g_aux = self.tile_ctx(hidden_aux)[:, :, None, None].expand(-1, -1, 4, 9)
+        feat_aux = torch.cat([out_aux, g_aux], dim=1)
+        aux_d = self.aux_danger(feat_aux).reshape(b, 3, 36)[:, :, :34].reshape(b, 102)
+        aux_w = self.aux_waits(feat_aux).reshape(b, 3, 36)[:, :, :34].reshape(b, 102)
+        return p_out, v_head, aux_t, aux_d.to(torch.float32), aux_w.to(torch.float32)
 
     def expected_placement(self, v_head: torch.Tensor) -> torch.Tensor:
         """価値ヘッドの出力 (B, value_classes) -> 期待順位点 (B, 1)。

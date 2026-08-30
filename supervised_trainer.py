@@ -480,6 +480,7 @@ def train_supervised_multitask(
     dropout=0.30,
     value_classes=1,
     decision_weights=None,
+    spatial_heads=False,
 ):
     # 【第二十九章 第 5 項】dropout を下げる根拠:
     # 105.7M サンプルに対して 39M パラメータは **欠適合の側**であって過適合ではない。
@@ -545,7 +546,8 @@ def train_supervised_multitask(
     )
 
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
-                                     dropout_p=dropout, value_classes=value_classes).to(device)
+                                     dropout_p=dropout, value_classes=value_classes,
+                                     spatial_heads=spatial_heads).to(device)
     print(f"モデル: dropout={dropout} / 価値ヘッド={value_classes} way"
           + (" (順位分布)" if value_classes > 1 else " (スカラー回帰)"))
     if value_classes > 1:
@@ -1041,17 +1043,32 @@ def train_supervised_multitask(
         atomic_save(frozen, path_frozen)
         print(f" -> [Info] 凍結ベースラインを保存しました: {path_frozen}")
 
-    # 死行チェック: 立直/ロン/ツモの重みノルムが打牌行と同程度あるか
-    weight = torch.load(path_base, map_location="cpu", weights_only=False)[
-        "policy_out.weight"
-    ].float()
-    norms = weight.norm(dim=1)
-    reference = float(norms[:34].median())
-    print(f" -> [Head Check] 打牌行ノルム中央値 = {reference:.3f}")
-    for action in (A.RIICHI, A.RON, A.TSUMO, A.PASS_RESPONSE, A.PON, A.CHI_LEFT):
-        ratio = float(norms[action]) / max(reference, 1e-8)
+    # 死行チェック: 立直/ロン/ツモの重みノルムが他の行と同程度あるか。
+    # 47 次元の旧アクション空間の添字を 54 次元ヘッドに使っていた事故の再発検知。
+    #
+    # 【空間ヘッドの場合 2026-08-31】policy_out という単一の行列は無くなり、
+    # 打牌は policy_tile (conv)、それ以外の 17 手は policy_other (17, 1024) に分かれる。
+    # 入力の次元が違うので打牌行とは直接比べられない。**17 手の中で相対比較する**。
+    # 比べる相手が変わるので、その旨を印字して取り違えを防ぐ。
+    sd = torch.load(path_base, map_location="cpu", weights_only=False)
+    if "policy_out.weight" in sd:
+        norms = sd["policy_out.weight"].float().norm(dim=1)
+        reference = float(norms[:34].median())
+        print(f" -> [Head Check] 打牌行ノルム中央値 = {reference:.3f}")
+        targets = (A.RIICHI, A.RON, A.TSUMO, A.PASS_RESPONSE, A.PON, A.CHI_LEFT)
+        idx = {a: a for a in targets}
+    else:
+        norms = sd["policy_other.weight"].float().norm(dim=1)   # 37..53 の 17 手
+        reference = float(norms.median())
+        print(f" -> [Head Check] 空間ヘッド。非打牌 17 手のノルム中央値 = {reference:.3f}"
+              f" (打牌は conv なので次元が違い、直接は比べられない)")
+        targets = (A.RIICHI, A.RON, A.TSUMO, A.PASS_RESPONSE, A.PON, A.CHI_LEFT)
+        idx = {a: a - 37 for a in targets}
+    for action in targets:
+        v = float(norms[idx[action]])
+        ratio = v / max(reference, 1e-8)
         flag = "OK" if ratio > 0.5 else "**DEAD**"
-        print(f"      {A.ACTION_NAMES[action]:<16} |w|={float(norms[action]):.3f} ({ratio:.2f}x) {flag}")
+        print(f"      {A.ACTION_NAMES[action]:<16} |w|={v:.3f} ({ratio:.2f}x) {flag}")
 
 
 if __name__ == "__main__":
@@ -1082,6 +1099,10 @@ if __name__ == "__main__":
     ap.add_argument("--dropout", type=float, default=0.30,
                     help="第二十九章 第 5 項。105.7M サンプルに 39M パラメータは欠適合の側で、"
                          "0.30 は RL の KL 基準値を 0 でなくして診断を汚す。再学習では 0.05")
+    ap.add_argument("--spatial-heads", action="store_true",
+                    help="第二十九章 第 2 項。打牌/danger/waits を trunk の (4,9) 格子に"
+                         "1x1 conv で載せる。34 マスがそのまま 34 種の牌なので、"
+                         "位置を潰してから線形層で作り直す必要が無い。FLOPs はむしろ減る")
     ap.add_argument("--value-classes", type=int, default=1,
                     help="1 = 従来のスカラー回帰 (既存チェックポイントと互換)。"
                          "4 = 順位分布 (第二十九章 第 5 項)。局収支は予測不能なので目標を移す")
@@ -1143,6 +1164,7 @@ if __name__ == "__main__":
         stop_file=args.stop_file,
         dropout=args.dropout,
         value_classes=args.value_classes,
+        spatial_heads=args.spatial_heads,
         decision_weights=([float(x) for x in args.decision_weights.split(",")]
                           if args.decision_weights else None),
         lambda_value=args.lambda_value,

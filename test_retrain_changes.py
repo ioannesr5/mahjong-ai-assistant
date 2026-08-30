@@ -121,6 +121,46 @@ r_w = float(g["立直 3 倍"][riichi_rows].abs().sum())
 check("立直サンプルの勾配が実際に増える", r_w > r_flat * 2.0,
       f"({r_flat:.5f} -> {r_w:.5f}, 比 {r_w/max(r_flat,1e-12):.2f})")
 
+print("=== 5. 逐牌の空間ヘッド (第 2 項) ===")
+from models import RED5_TILE_IDS  # noqa: E402
+
+ms = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, spatial_heads=True)
+ms.eval()
+with torch.no_grad():
+    ps, vs, ts, ds, ws = ms(st, cv, sq)
+check("方策の形は (3, 54)", tuple(ps.shape) == (3, 54), f"(={tuple(ps.shape)})")
+check("danger の形は (3, 102)", tuple(ds.shape) == (3, 102), f"(={tuple(ds.shape)})")
+check("waits の形は (3, 102)", tuple(ws.shape) == (3, 102), f"(={tuple(ws.shape)})")
+check("tenpai は MLP のまま (3, 3)", tuple(ts.shape) == (3, 3))
+check("policy_out (旧い線形層) はもう存在しない", not hasattr(ms, "policy_out"))
+
+# 牌 id と 4x9 のマスの対応が本当に合っているか。
+# trunk の出力を直接差し替えて、特定のマスだけを立てたときに
+# 対応する牌の logit だけが動くことを見る。これが合っていないと、
+# 「空間ヘッドにした」つもりで牌の意味を取り違えたまま学習してしまう。
+with torch.no_grad():
+    ms.policy_tile[2].weight.zero_(); ms.policy_tile[2].bias.zero_()
+    ms.policy_tile[0].weight.zero_(); ms.policy_tile[0].bias.zero_()
+    # 中間 0ch を「入力チャネル 0 をそのまま通す」 + 出力 ch0 が中間 0ch を拾う
+    ms.policy_tile[0].weight[0, 0, 0, 0] = 1.0
+    ms.policy_tile[2].weight[0, 0, 0, 0] = 1.0
+    ms.tile_ctx.weight.zero_(); ms.tile_ctx.bias.zero_()
+    for tile in (0, 8, 9, 17, 26, 33):
+        probe = torch.zeros(1, 256, 4, 9)
+        probe[0, 0, tile // 9, tile % 9] = 5.0
+        pt = ms.policy_tile(torch.cat([probe, torch.zeros(1, 64, 4, 9)], dim=1))
+        got = int(pt.reshape(1, 2, 36)[0, 0, :34].argmax())
+        check(f"マス ({tile//9},{tile%9}) が牌 id {tile} に対応", got == tile, f"(={got})")
+
+# 赤 5 は 5m=4 / 5p=13 / 5s=22 のマスから読む
+check("赤 5 の牌 id は (4, 13, 22)", RED5_TILE_IDS == (4, 13, 22), f"(={RED5_TILE_IDS})")
+
+n_old = sum(p.numel() for p in SmartMahjongMultiTaskNet(num_blocks=18).parameters())
+n_new = sum(p.numel() for p in ms.parameters())
+print(f"    パラメータ数 従来 {n_old:,} -> 空間ヘッド {n_new:,} "
+      f"({(n_new-n_old)/n_old:+.2%})")
+check("パラメータが増えすぎていない (+5% 以内)", abs(n_new - n_old) / n_old < 0.05)
+
 print()
 print("=== 結果:", "全部通った" if ok else "★ 落ちた項目がある", "===")
 sys.exit(0 if ok else 1)
