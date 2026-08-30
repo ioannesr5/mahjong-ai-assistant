@@ -201,6 +201,7 @@ class Sample:
     tenpai: np.ndarray  # 3 = 他家3人の聴牌フラグ
     danger: np.ndarray  # 102 = 3家 × 34 の放銃確率
     dealin_pt: np.ndarray  # 102 = 3家 × 34 の放銃点数 (点。役無しなら 0)
+    kyoku_outcome: int = 3  # 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局
     score_hand: float = 0.0  # この局の自分の点数変動 / 10000 (稠密だが局所的)
     score_final: float = 0.0  # 半荘終了時の順位点 (ウマ)。これが本来の目的関数
 
@@ -658,7 +659,13 @@ class MjaiReplayParser:
                         last_tile=winning_tile, last_actor=target,
                         hand_override=hand_with_win,
                     )
-                samples.extend(self._settle(event.get("deltas", [0, 0, 0, 0])))
+                # ロンなら target が放銃者、ツモなら放銃者はいない
+                _t = event.get("target")
+                samples.extend(self._settle(
+                    event.get("deltas", [0, 0, 0, 0]),
+                    winner=actor,
+                    loser=(_t if _t is not None and _t != actor else None),
+                ))
 
             elif etype == "ryukyoku":
                 samples.extend(self._settle(event.get("deltas", [0, 0, 0, 0])))
@@ -687,12 +694,29 @@ class MjaiReplayParser:
         for sample in samples:
             sample.score_final = self._placement_by_seat[sample.actor]
 
-    def _settle(self, deltas: list[int]) -> list[Sample]:
-        """局終了: 実際の点数変動をサンプルに書き込んで確定させる"""
+    def _settle(self, deltas: list[int], winner: int | None = None,
+                loser: int | None = None) -> list[Sample]:
+        """局終了: 実際の点数変動と **局の結末** をサンプルに書き込んで確定させる。
+
+        【局の結末を足した理由 2026-08-31 / 第二十九章 第 5 項】
+        価値ヘッドの目標を「局収支」から動かす話の片割れ。
+        局収支はオラクルでも explained variance +0.003 しか無く本質的に予測できない。
+        一方 **「この局がどう終わるか」の 4 分類** は、聴牌気配・立直の有無・
+        自分の手の進みから十分予測できる量で、しかも押し引きに直接効く。
+        0 = 自分の和了 / 1 = 自分の放銃 / 2 = 他家の和了 (自分は無関係) / 3 = 流局
+        """
         if len(deltas) != 4:
             raise ReplayFormatError(f"deltas の長さが 4 ではありません: {deltas}")
         for s in self.kyoku_samples:
             s.score_hand = float(deltas[s.actor]) / 10000.0
+            if winner is None:
+                s.kyoku_outcome = 3                       # 流局
+            elif s.actor == winner:
+                s.kyoku_outcome = 0                       # 自分の和了
+            elif loser is not None and s.actor == loser:
+                s.kyoku_outcome = 1                       # 自分の放銃
+            else:
+                s.kyoku_outcome = 2                       # 他家の和了
         for i, p in enumerate(self.players):
             p.score += int(deltas[i])
         out = self.kyoku_samples

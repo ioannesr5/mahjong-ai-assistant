@@ -227,6 +227,7 @@ class MahjongSupervisedDataset(Dataset):
             # **無いときはゼロを返す**のではなく、持っていないことを明示して
             # 学習側が重みを 0 にできるようにする (ゼロを目標に学習させない)。
             self.has_dealin = "target_dealin_pt" in f
+            self.has_outcome = "target_kyoku_outcome" in f
         supported = (4, 5)
         got = int(self.attrs.get("schema_version", -1))
         if got not in supported:
@@ -268,6 +269,7 @@ class MahjongSupervisedDataset(Dataset):
         waits = torch.from_numpy(f["target_waits"][idx].astype(np.float32))
         dealin = (torch.from_numpy(f["target_dealin_pt"][idx].astype(np.float32))
                   if self.has_dealin else torch.zeros(102))
+        outcome = int(f["target_kyoku_outcome"][idx]) if self.has_outcome else 3
 
         if self.is_train:
             state_2d, action, legal_mask, waits, danger, seq_hist, dealin = self.augmenter(
@@ -287,6 +289,7 @@ class MahjongSupervisedDataset(Dataset):
             "target_danger": danger,
             "target_waits": waits,
             "target_dealin_pt": dealin,
+            "target_kyoku_outcome": torch.tensor(outcome, dtype=torch.long),
         }
 
 
@@ -488,6 +491,7 @@ def train_supervised_multitask(
     lambda_danger=0.3,
     lambda_waits=1.0,
     lambda_dealin=0.0,
+    lambda_outcome=0.0,
     label_smoothing=0.02,
     final_value_weight=0.5,
     seed=20260818,
@@ -567,7 +571,8 @@ def train_supervised_multitask(
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
                                      dropout_p=dropout, value_classes=value_classes,
                                      spatial_heads=spatial_heads,
-                                     dealin_head=bool(lambda_dealin)).to(device)
+                                     dealin_head=bool(lambda_dealin),
+                                     outcome_head=bool(lambda_outcome)).to(device)
     print(f"モデル: dropout={dropout} / 価値ヘッド={value_classes} way"
           + (" (順位分布)" if value_classes > 1 else " (スカラー回帰)"))
     if value_classes > 1:
@@ -697,7 +702,7 @@ def train_supervised_multitask(
         waits_true = batch["target_waits"].to(device)
 
         out = model(state_2d, cond_vec, seq_hist, rl_mode=False,
-                    want_dealin=bool(lambda_dealin))
+                    want_dealin=bool(lambda_dealin or lambda_outcome))
         logits, value, tenpai, danger, waits = out[:5]
         dec = batch["decision_type"].to(device)
         sw = None
@@ -738,10 +743,17 @@ def train_supervised_multitask(
             loss_dealin = directml_safe_huber(out[5], dealin_true, huber_beta)
         else:
             loss_dealin = zero
+        # 【第 5 項】局の結末 4 分類。局収支と違って予測できる量で、
+        # しかも押し引きに直接効く。
+        if lambda_outcome:
+            loss_outcome = F.cross_entropy(
+                out[-1].float(), batch["target_kyoku_outcome"].to(device))
+        else:
+            loss_outcome = zero
         total = lambda_policy * loss_policy
         for _w, _l in ((lambda_value, loss_value), (lambda_tenpai, loss_tenpai),
                        (lambda_danger, loss_danger), (lambda_waits, loss_waits),
-                       (lambda_dealin, loss_dealin)):
+                       (lambda_dealin, loss_dealin), (lambda_outcome, loss_outcome)):
             if _w:
                 total = total + _w * _l
         parts = {
@@ -751,6 +763,7 @@ def train_supervised_multitask(
             "danger": float(loss_danger),
             "waits": float(loss_waits),
             "dealin": float(loss_dealin),
+            "outcome": float(loss_outcome),
         }
         # 【value_mae の基準について】4 way のときは期待順位点に戻して測るが、
         # 比べる相手も target_value_final (ウマ) に変える。
@@ -1126,6 +1139,8 @@ if __name__ == "__main__":
     ap.add_argument("--lambda-danger", type=float, default=0.3)
     ap.add_argument("--lambda-dealin", type=float, default=0.0,
                     help="第二十九章 第 3 項。放銃点数 log1p(点/1000) の回帰頭の重み。0 で無効 (既定)。schema 5 の h5 が要る")
+    ap.add_argument("--lambda-outcome", type=float, default=0.0,
+                    help="第二十九章 第 5 項。局の結末 4 分類 (自摸/放銃/他家和了/流局) の重み")
     ap.add_argument("--lambda-waits", type=float, default=1.0,
                     help="補助頭の重み。0 にすると方策のみで学習する (切り分け用)")
     ap.add_argument("--no-warmup", action="store_true",
@@ -1209,4 +1224,5 @@ if __name__ == "__main__":
         lambda_danger=args.lambda_danger,
         lambda_waits=args.lambda_waits,
         lambda_dealin=args.lambda_dealin,
+        lambda_outcome=args.lambda_outcome,
     )

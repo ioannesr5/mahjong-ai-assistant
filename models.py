@@ -129,7 +129,8 @@ class SmartMahjongMultiTaskNet(nn.Module):
 
     def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
                  dropout_p=0.30, value_classes=1, spatial_heads=False,
-                 spatial_ctx=64, spatial_width=64, dealin_head=False):
+                 spatial_ctx=64, spatial_width=64, dealin_head=False,
+                 outcome_head=False):
         super().__init__()
         self.value_classes = value_classes
         self.spatial_heads = spatial_heads
@@ -155,6 +156,16 @@ class SmartMahjongMultiTaskNet(nn.Module):
 
         self.aux_tenpai = build_aux_mlp(1024, 3)      # 牌に紐付かないので常に MLP
         self.has_dealin_head = dealin_head
+        self.has_outcome_head = outcome_head
+        if outcome_head:
+            # 【第二十九章 第 5 項】局の結末 4 分類。
+            # 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局。
+            # 局収支 (予測不能) の代わりに、押し引きに直接効く
+            # 「この局がどう終わるか」を予測させる。牌に紐付かないので MLP。
+            self.aux_outcome = nn.Sequential(
+                nn.Linear(1024, 256), nn.LayerNorm(256), nn.ReLU(inplace=True),
+                nn.Linear(256, 4),
+            )
 
         if not spatial_heads:
             self.policy_out = nn.Linear(1024, 54)
@@ -238,8 +249,10 @@ class SmartMahjongMultiTaskNet(nn.Module):
             aux_d = self.aux_danger(hidden_aux).to(torch.float32)
             aux_w = self.aux_waits(hidden_aux).to(torch.float32)
             if want_dealin:
-                return (p_out, v_head, aux_t, aux_d, aux_w,
-                        self.aux_dealin(hidden_aux).to(torch.float32))
+                extra = [self.aux_dealin(hidden_aux).to(torch.float32)]
+                if self.has_outcome_head:
+                    extra.append(self.aux_outcome(hidden_aux).to(torch.float32))
+                return (p_out, v_head, aux_t, aux_d, aux_w, *extra)
             return p_out, v_head, aux_t, aux_d, aux_w
 
         # --- 逐牌の空間ヘッド ---------------------------------------------
@@ -264,7 +277,10 @@ class SmartMahjongMultiTaskNet(nn.Module):
         aux_d = take34(self.aux_danger(feat_aux))
         aux_w = take34(self.aux_waits(feat_aux))
         if want_dealin:
-            return p_out, v_head, aux_t, aux_d, aux_w, take34(self.aux_dealin(feat_aux))
+            extra = [take34(self.aux_dealin(feat_aux))]
+            if self.has_outcome_head:
+                extra.append(self.aux_outcome(hidden_aux).to(torch.float32))
+            return (p_out, v_head, aux_t, aux_d, aux_w, *extra)
         return p_out, v_head, aux_t, aux_d, aux_w
 
     def expected_placement(self, v_head: torch.Tensor) -> torch.Tensor:

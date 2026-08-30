@@ -72,6 +72,8 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     # 第二十九章 第 3 項。放銃したときに払う点数 (点)。役無しは 0。
     # float16 だと 8000 点台の刻みが粗くなるので float32 のままにする。
     "target_dealin_pt": ((102,), "float32"),
+    # 第二十九章 第 5 項。局の結末 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局
+    "target_kyoku_outcome": ((), "int8"),
     "target_waits": ((102,), "float32"),
     "game_id": ((), "int32"),
     "kyoku_id": ((), "int16"),
@@ -113,6 +115,7 @@ def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
         "target_tenpai": np.stack([s.tenpai for s in samples]).astype(np.float32),
         "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
         "target_dealin_pt": np.stack([s.dealin_pt for s in samples]).astype(np.float32),
+        "target_kyoku_outcome": np.array([s.kyoku_outcome for s in samples], dtype=np.int8),
         "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
         "game_id": np.full(len(samples), game_id, dtype=np.int32),
         "kyoku_id": np.array([s.kyoku_index for s in samples], dtype=np.int16),
