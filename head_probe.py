@@ -56,6 +56,53 @@ POS_WEIGHT = 20.0          # supervised_trainer.py の waits と同じ値
 WAITS_MEAN = 1.72          # precision_probe.py の実測
 
 
+def stable_bce(logits, targets, pos_weight=None):
+    """勾配を殺さない BCE。**clamp を使わない。**
+
+    【なぜ自前で書くか 2026-08-30】models.directml_safe_bce_with_logits は
+        probs = torch.clamp(torch.sigmoid(logits), 1e-7, 1 - 1e-7)
+    としているが、**torch.clamp は界の外で勾配が厳密に 0 になる**。
+    つまり logit が -16.1 を下回った瞬間、その要素は二度と学習しない。
+
+    第十三段の D (3x3 conv 2 段) がこれに落ちた。出力の平均が -103 まで発散し、
+    epoch 2 以降 precision が 0.0317 で 1 桁も動かなくなった。
+    「天井を測る役」が黙って死んでいたので、天井について何も言えなくなった。
+
+    ここでは数値的に安定な恒等式を elementwise だけで組む (DirectML でも安全):
+        BCE(x, t) = max(x, 0) - x*t + log(1 + exp(-|x|))
+    pos_weight つきは正例の項だけを w 倍する:
+        w*t*softplus(-x) + (1-t)*softplus(x)
+    どちらも clamp が無いので、飽和しても勾配は指数的に小さくなるだけで 0 にならない。
+
+    models.py 側は **変えない**。あちらは SL 本体と RL が使っており、
+    黙って挙動を変えると過去の全評価と地続きでなくなる。
+    """
+    x = logits
+    if pos_weight is None:
+        return (torch.clamp_min(x, 0) - x * targets
+                + torch.log1p(torch.exp(-torch.abs(x)))).mean()
+    sp_neg = torch.clamp_min(-x, 0) + torch.log1p(torch.exp(-torch.abs(x)))  # softplus(-x)
+    sp_pos = torch.clamp_min(x, 0) + torch.log1p(torch.exp(-torch.abs(x)))   # softplus(x)
+    return (pos_weight * targets * sp_neg + (1.0 - targets) * sp_pos).mean()
+
+
+def init_output_bias(head, base_rate: float) -> None:
+    """最後の層のバイアスを基準率の logit に置く。
+
+    danger の正例率は 3% ほどしかないので、バイアスが 0 から始まると
+    最初の数百歩は「全部を下げる」だけに費やされ、その途中で発散しやすい。
+    logit(基準率) から始めれば最初から釣り合っている。
+    """
+    b = math.log(base_rate / (1 - base_rate))
+    last = None
+    for m in head.modules():
+        if isinstance(m, (nn.Linear, nn.Conv2d)) and m.bias is not None:
+            last = m
+    if last is not None:
+        with torch.no_grad():
+            last.bias.fill_(b)
+
+
 def pick_device() -> torch.device:
     try:
         import torch_directml
@@ -142,6 +189,31 @@ class BigConvHead(nn.Module):
         return gather34(self.body(torch.cat([tmap, g], dim=1)))
 
 
+class FlatMLPHead(nn.Module):
+    """F: 特徴地図を平坦化して MLP に入れる。**B と同じ情報、空間対応の仮定だけ無し。**
+
+    【なぜ要るか 2026-08-30】B (1x1 conv) が振るわなかったとき、
+    理由は 2 つ考えられる:
+      (a) 地図に牌ごとの危険の情報がそもそも無い
+      (b) 情報はあるが、マス (r,c) が牌 r*9+c に対応していない
+    凍結した trunk は flatten -> MLP の頭で学習されたので、
+    **マスと牌の対応を保つ圧力が一度もかかっていない**。(b) は十分あり得る。
+    F は B と同じ入力を、対応の仮定なしで使う。F >> B なら (b)、
+    F も低ければ (a) である。この切り分けが付かないと
+    「第二十九章の 1x1 conv は駄目」とは言えない (再学習なら trunk 側が適応するので)。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(), nn.Linear(256 * 4 * 9, 256), nn.LayerNorm(256),
+            nn.ReLU(inplace=True), nn.Linear(256, 102),
+        )
+
+    def forward(self, tmap, hidden):
+        return self.net(tmap)
+
+
 class FrozenHead(nn.Module):
     """O / W: 既存の重みをそのまま使う。学習はしない。"""
 
@@ -201,10 +273,14 @@ def train_head(head, tr, va_sel, device, cli, pos_weight=None):
     step = 0
     rng = np.random.default_rng(cli.seed)
     best = (-1.0, -1, None)          # (選別側 precision@1, epoch, 重み)
+    diverged = False
+    overfit = False
+    prev_loss = None
 
     for ep in range(cli.epochs):
         starts = np.arange(0, n, chunk)
         rng.shuffle(starts)
+        loss_sum, loss_cnt, logit_min = 0.0, 0, 0.0
         for s0 in starts:
             s1 = min(s0 + chunk, n)
             order = rng.permutation(s1 - s0)
@@ -217,18 +293,40 @@ def train_head(head, tr, va_sel, device, cli, pos_weight=None):
                 x_h = ch[sel].to(device)
                 y = cd[sel].to(device)
                 logit = head(x_m, x_h).to(torch.float32)
-                loss = (directml_safe_weighted_bce(logit, y, pos_weight)
-                        if pos_weight else directml_safe_bce_with_logits(logit, y))
+                loss = stable_bce(logit, y, pos_weight)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 # 余弦で 0 まで落とす。変体ごとに同じ予算にするため steps_total で割る
                 for g in opt.param_groups:
                     g["lr"] = cli.lr * 0.5 * (1 + math.cos(math.pi * step / steps_total))
+                if cli.clip:
+                    torch.nn.utils.clip_grad_norm_(head.parameters(), cli.clip)
                 opt.step()
                 step += 1
+                loss_sum += float(loss); loss_cnt += 1
+                logit_min = min(logit_min, float(logit.min()))
         (tab_sel, _, _), _ = evaluate(head, va_sel, device)
         p1 = tab_sel[1][0]
-        print(f"    epoch {ep+1}/{cli.epochs}  選別側 precision@1 {p1:.4f}", flush=True)
+        # 【損失と logit の下限を必ず出す理由 2026-08-30】D が発散して
+        # 出力が -103 まで飛び、clamp で勾配が死んで固まっていたのに、
+        # precision だけ見ていたので「性能が出ない頭」に見えていた。
+        # 損失が下がっているか、logit が飽和域に行っていないかは毎回目視できるようにする。
+        print(f"    epoch {ep+1}/{cli.epochs}  選別側 precision@1 {p1:.4f}  "
+              f"訓練損失 {loss_sum/max(loss_cnt,1):.5f}  logit 最小 {logit_min:.1f}",
+              flush=True)
+        # 【判定を損失に変えた理由 2026-08-30】最初は logit_min < -30 を発散の印にしたが、
+        # **誤報だった**。D は logit が -67 まで行きながら訓練損失は
+        # 0.02501 -> 0.02052 と単調に下がり続けていた。単に易しい負例に対して
+        # 自信を持っただけで、壊れてはいない。発散なら損失が上がる。
+        # 一方 D の本当の問題は **過学習** だった (選別側は epoch 3 の 0.1623 が頂点で、
+        # 以後 0.1368 まで下がる一方、訓練損失は下がり続ける)。そちらを印にする。
+        cur = loss_sum / max(loss_cnt, 1)
+        if prev_loss is not None and cur > prev_loss * 1.05:
+            diverged = True
+            print(f"    ★ 訓練損失が上がった ({prev_loss:.5f} -> {cur:.5f})。発散を疑う。")
+        prev_loss = cur
+        if ep >= 2 and p1 < best[0] * 0.92:
+            overfit = True
         if p1 > best[0]:
             best = (p1, ep, {k: v.detach().cpu().clone() for k, v in head.state_dict().items()})
     if best[2] is not None:
@@ -241,7 +339,9 @@ def train_head(head, tr, va_sel, device, cli, pos_weight=None):
     if not_converged:
         print(f"    ★ 最終 epoch が最良。まだ収束していない可能性がある "
               f"(--epochs を増やして確かめること)")
-    return head, not_converged
+    return head, (("未収束" if not_converged else "")
+                  + ("発散" if diverged else "")
+                  + ("過学習" if overfit and not not_converged else ""))
 
 
 @torch.no_grad()
@@ -304,6 +404,11 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=20260830)
     ap.add_argument("--ram", choices=("auto", "yes", "no"), default="auto")
+    ap.add_argument("--clip", type=float, default=1.0,
+                    help="勾配のノルム上限。0 で無効。D の発散対策")
+    ap.add_argument("--train-n", type=int, default=0,
+                    help="訓練に使う件数を絞る (0 で全部)。A が O に届かない原因が"
+                         "標本数なのかを、この値を振って調べる")
     cli = ap.parse_args()
 
     device = pick_device()
@@ -316,8 +421,13 @@ def main() -> None:
     tr = load_cache(cli.train_cache, want_ram)
     va = load_cache(cli.val_cache, True)
     va_sel, va_rep = split_val(va)
+    if cli.train_n and cli.train_n < len(tr["hidden"]):
+        tr = {k: v[:cli.train_n] for k, v in tr.items()}
     print(f"訓練 {len(tr['hidden']):,} 件 / 検証 選別 {len(va_sel['hidden']):,}"
           f" 報告 {len(va_rep['hidden']):,}")
+    base_rate = float(np.asarray(tr["danger"][:20000], dtype=np.float32).mean())
+    print(f"danger の基準率 {base_rate:.4f} (出力バイアスの初期値 "
+          f"{math.log(base_rate/(1-base_rate)):+.2f})")
 
     payload = torch.load(cli.ckpt, map_location="cpu", weights_only=False)
     state = payload.get("model_state_dict", payload.get("model", payload))
@@ -333,6 +443,7 @@ def main() -> None:
         "B": ("Conv 1x1 (第29章の1番)", ConvHead, None, True),
         "C": ("Conv 1x1 + 大域条件", ConvGlobalHead, None, True),
         "D": ("3x3 conv 2 段 (天井)", BigConvHead, None, True),
+        "F": ("地図を平坦化して MLP", FlatMLPHead, None, True),
     }
 
     rows = []
@@ -341,9 +452,10 @@ def main() -> None:
         print(f"\n=== {key}  {name} ===", flush=True)
         t0 = time.time()
         head = build()
-        warn = False
+        warn = ""
         if trainable:
             import copy
+            init_output_bias(head, base_rate)
             sub = copy.copy(cli)
             if key == "D" and cli.epochs_big:
                 sub.epochs = cli.epochs_big
@@ -368,14 +480,16 @@ def main() -> None:
     for key, name, tab, a, _, warn in rows:
         p1, c1 = tab[1]
         print(f"  {key:2s} {name:28s} {p1:7.4f} {tab[3][0]:7.4f} {tab[8][0]:7.4f} "
-              f"{p1/c1:10.1%} {a:7.4f}{'  ★未収束' if warn else ''}")
+              f"{p1/c1:10.1%} {a:7.4f}{('  ★' + warn) if warn else ''}")
 
     d = {k: t[1][0] for k, _, t, _, _, _ in rows}
-    if any(w for *_, w in rows):
+    bad = [k for k, *_, w in rows if w]
+    if bad:
         print()
-        print("  ★ 未収束の印が付いた変体は、予算を増やせばまだ上がる。")
-        print("     特に D にこれが付いた場合、**天井を低く見積もっている**ので、")
-        print("     『頭では上がらない』とは結論できない。--epochs を増やして測り直すこと。")
+        print(f"  ★ 印の付いた変体 ({', '.join(bad)}) の数字は使えない。")
+        print("     未収束 = 予算を増やせばまだ上がる。発散 = 学習そのものが壊れている。")
+        print("     特に D に付いた場合、**天井を低く見積もっている**ので、")
+        print("     『頭では上がらない』とは結論できない。")
     print()
     print("  読み方:")
     if "O" in d:
@@ -386,9 +500,15 @@ def main() -> None:
         print("300k で O を再現できている。B〜D の比較は信用してよい"
               if gap > -0.01 else
               "★ 300k では O を再現できていない。B〜D は A との差でしか読めない")
-    for k, label in (("B", "1x1 conv"), ("C", "1x1 conv + 大域"), ("D", "3x3 の天井")):
+    for k, label in (("B", "1x1 conv"), ("C", "1x1 conv + 大域"),
+                     ("D", "3x3 の天井"), ("F", "地図を平坦 MLP")):
         if k in d and "A" in d:
             print(f"    {k} - A = {d[k]-d['A']:+.4f}  ({label} が形として効くか)")
+    if "F" in d and "B" in d:
+        print(f"    F - B = {d['F']-d['B']:+.4f}  ", end="")
+        print("地図には情報があるが **マスと牌が対応していない**"
+              if d["F"] - d["B"] > 0.02 else
+              "地図に牌ごとの情報がそもそも乏しい")
     if "E" in d and "A" in d:
         print(f"    E - A = {d['E']-d['A']:+.4f}  (損失の重み付けだけの効果)")
     if "W" in d and "O" in d:
