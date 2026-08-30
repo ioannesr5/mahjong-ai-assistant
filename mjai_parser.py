@@ -202,6 +202,7 @@ class Sample:
     danger: np.ndarray  # 102 = 3家 × 34 の放銃確率
     dealin_pt: np.ndarray  # 102 = 3家 × 34 の放銃点数 (点。役無しなら 0)
     kyoku_outcome: int = 3  # 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局
+    actor_skill: float = 0.0  # 打者の強さ指数 (大きいほど強い、席数で縮小済み)
     score_hand: float = 0.0  # この局の自分の点数変動 / 10000 (稠密だが局所的)
     score_final: float = 0.0  # 半荘終了時の順位点 (ウマ)。これが本来の目的関数
 
@@ -231,7 +232,15 @@ class MjaiReplayParser:
         emit_riichi_negatives: bool = True,
         call_negative_rate: float = 1.0,
         rng: np.random.Generator | None = None,
+        skill_index: dict | None = None,
     ):
+        # 【第二十九章 第 4 項のデータ側だけ 2026-08-31】
+        # 第四十三章の実測 (上限 0.024 順位、確認に 4 倍の評価予算) により
+        # **条件付けは投じない**。ただし h5 は第 3 項のためにどのみち作り直すので、
+        # 列だけは書いておく。限界費用がほぼ 0 で、
+        # 「今決めないと二度と足せない」という性質を消せる。
+        self.skill_index = skill_index or {}
+        self.player_names: list[str] = []
         self.extractor = extractor
         self.shanten = Shanten()
         self.emit_call_negatives = emit_call_negatives
@@ -373,8 +382,16 @@ class MjaiReplayParser:
                 tenpai=tenpai,
                 danger=danger,
                 dealin_pt=dealin,
+                actor_skill=self._skill_of(seat),
             )
         )
+
+    def _skill_of(self, seat: int) -> float:
+        """その席の打者の強さ指数。名前が分からない / 表に無ければ 0 (平均)。"""
+        if not self.skill_index or seat >= len(self.player_names):
+            return 0.0
+        entry = self.skill_index.get(self.player_names[seat])
+        return float(entry[0]) if entry else 0.0
 
     def _discard_legal_mask(self, seat: int) -> np.ndarray:
         """手牌から打てる牌の集合。立直後はツモ切りのみ。"""
@@ -573,6 +590,9 @@ class MjaiReplayParser:
 
         for idx, event in enumerate(events):
             etype = event.get("type")
+
+            if etype == "start_game":
+                self.player_names = list(event.get("names") or [])
 
             if etype == "start_kyoku":
                 self.kyoku_counter += 1

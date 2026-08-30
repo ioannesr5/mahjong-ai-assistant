@@ -74,6 +74,8 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "target_dealin_pt": ((102,), "float32"),
     # 第二十九章 第 5 項。局の結末 0=自分の和了 1=自分の放銃 2=他家の和了 3=流局
     "target_kyoku_outcome": ((), "int8"),
+    # 第二十九章 第 4 項。**書くだけで学習には使わない** (第四十三章)。
+    "actor_skill": ((), "float32"),
     "target_waits": ((102,), "float32"),
     "game_id": ((), "int32"),
     "kyoku_id": ((), "int16"),
@@ -116,6 +118,7 @@ def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
         "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
         "target_dealin_pt": np.stack([s.dealin_pt for s in samples]).astype(np.float32),
         "target_kyoku_outcome": np.array([s.kyoku_outcome for s in samples], dtype=np.int8),
+        "actor_skill": np.array([s.actor_skill for s in samples], dtype=np.float32),
         "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
         "game_id": np.full(len(samples), game_id, dtype=np.int32),
         "kyoku_id": np.array([s.kyoku_index for s in samples], dtype=np.int16),
@@ -183,13 +186,19 @@ class DatasetWriter:
 _WORKER_PARSER: MjaiReplayParser | None = None
 
 
-def _worker_init(call_negative_rate: float, seed: int) -> None:
+def _worker_init(call_negative_rate: float, seed: int, skill_path: str | None = None) -> None:
     global _WORKER_PARSER
     _use_utf8_stdout()
+    skill = None
+    if skill_path and os.path.exists(skill_path):
+        import json as _json
+        with open(skill_path, encoding='utf-8') as fh:
+            skill = _json.load(fh).get('index')
     _WORKER_PARSER = MjaiReplayParser(
         MahjongFeatureExtractor256(),
         call_negative_rate=call_negative_rate,
         rng=np.random.default_rng(seed + os.getpid()),
+        skill_index=skill,
     )
 
 
@@ -215,6 +224,7 @@ def _build_split(
     seed: int,
     verify_every: int,
     common_meta: dict,
+    skill_path: str | None = None,
 ) -> None:
     print(f"\n--- 構築開始: {out_path} ({len(split_files)} 対局, workers={workers}) ---")
     writer = DatasetWriter(out_path, compression=compression)
@@ -238,13 +248,14 @@ def _build_split(
             next_verify = writer.n + verify_every
 
     if workers <= 1:
-        _worker_init(call_negative_rate, seed)
+        _worker_init(call_negative_rate, seed, skill_path)
         for item in tqdm(items, desc=f"Parsing {split_name}"):
             consume(_worker_parse(item))
     else:
         ctx = mp.get_context("spawn")
         with ctx.Pool(
-            processes=workers, initializer=_worker_init, initargs=(call_negative_rate, seed)
+            processes=workers, initializer=_worker_init,
+            initargs=(call_negative_rate, seed, skill_path)
         ) as pool:
             for result in tqdm(
                 pool.imap_unordered(_worker_parse, items, chunksize=4),
@@ -283,6 +294,7 @@ def build_dataset(
     compression: str | None = "lzf",
     workers: int = 1,
     verify_every: int = 20000,
+    skill_path: str | None = None,
 ) -> None:
     os.makedirs(output_dir, exist_ok=True)
 
@@ -336,6 +348,7 @@ def build_dataset(
             seed=seed,
             verify_every=verify_every,
             common_meta=common_meta,
+            skill_path=skill_path,
         )
 
 
@@ -349,6 +362,8 @@ if __name__ == "__main__":
     ap.add_argument("--call-negative-rate", type=float, default=1.0)
     ap.add_argument("--compression", default="lzf", choices=["lzf", "gzip", "none"])
     ap.add_argument("--seed", type=int, default=20260818)
+    ap.add_argument("--skill-index", default=None,
+                    help="build_skill_index.py が作る json。渡すと actor_skill 列に入る。第四十三章により学習では使わないが、後から試せるようにだけしておく")
     args = ap.parse_args()
 
     # 保存形式の可逆性を起動時に 1 度だけ厳密検査する
@@ -369,4 +384,5 @@ if __name__ == "__main__":
         compression=None if args.compression == "none" else args.compression,
         workers=args.workers,
         seed=args.seed,
+        skill_path=args.skill_index,
     )
