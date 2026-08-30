@@ -104,9 +104,30 @@ class MahjongBeliefCrossAttention(nn.Module):
         return self.norm(cnn_query + self.dropout(attn_out.squeeze(1)))
 
 
+# 終局順位点 (ウマ)。mjai_parser.FINAL_PLACEMENT_POINTS と同じ並び。
+# 価値ヘッドを 4 way の順位分布にしたとき、期待値に戻すのに使う。
+PLACEMENT_POINTS = (1.2, 0.3, -0.1, -1.8)
+
+
 class SmartMahjongMultiTaskNet(nn.Module):
-    def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18, dropout_p=0.30):
+    """
+    【value_classes について 2026-08-31】既定の 1 は従来どおりのスカラー回帰で、
+    既存のチェックポイント (sl_baseline_frozen.pth など) がそのまま読める。
+    4 を渡すと価値ヘッドが **順位 4 分類** になる (第二十九章 第 5 項)。
+
+    なぜ変えるか: 局収支は本質的に予測できない (オラクルでも explained variance
+    +0.003)。一方 V(s) と順位点の相関は 0.554 あり、「情勢」の把握には効いている。
+    だから目標を「予測できない局収支」から「予測できる順位分布」に移す。
+
+    出力の形は (B, value_classes) で、既定の 1 では (B, 1) ——
+    つまり **既定では今までと 1 ビットも変わらない**。
+    4 のときの期待順位点は expected_placement() で取る。
+    """
+
+    def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
+                 dropout_p=0.30, value_classes=1):
         super().__init__()
+        self.value_classes = value_classes
         self.conv_init = nn.Conv2d(input_channels, 256, kernel_size=3, padding=1, bias=False)
         self.bn_init = nn.BatchNorm2d(256)
         self.res_blocks = nn.ModuleList(
@@ -121,7 +142,7 @@ class SmartMahjongMultiTaskNet(nn.Module):
         )
 
         self.policy_out = nn.Linear(1024, 54)
-        self.value_head = nn.Linear(1024, 1)
+        self.value_head = nn.Linear(1024, value_classes)
 
         def build_aux_mlp(in_dim, out_dim):
             return nn.Sequential(
@@ -156,6 +177,18 @@ class SmartMahjongMultiTaskNet(nn.Module):
         aux_w = self.aux_waits(hidden_aux).to(torch.float32)
 
         return p_out, v_head, aux_t, aux_d, aux_w
+
+    def expected_placement(self, v_head: torch.Tensor) -> torch.Tensor:
+        """価値ヘッドの出力 (B, value_classes) -> 期待順位点 (B, 1)。
+
+        value_classes=1 のときは素通し。4 のときは softmax して
+        ウマ (1.2 / 0.3 / -0.1 / -1.8) の期待値を返す。
+        RL 側や診断はスカラーを前提にしているので、その境目をここ 1 箇所に閉じ込める。
+        """
+        if self.value_classes == 1:
+            return v_head
+        w = torch.tensor(PLACEMENT_POINTS, dtype=v_head.dtype, device=v_head.device)
+        return (F.softmax(v_head.float(), dim=-1).to(v_head.dtype) * w).sum(-1, keepdim=True)
 
 
 class DirectMLSafeAdamW(Optimizer):

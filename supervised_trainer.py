@@ -46,6 +46,7 @@ from tqdm import tqdm
 import actions as A
 from feature_extractor import SEQ_PAD_TOKEN
 from models import (
+    PLACEMENT_POINTS,
     DirectMLSafeAdamW,
     SmartMahjongMultiTaskNet,
     directml_safe_bce_with_logits,
@@ -411,7 +412,7 @@ def plot_training_history(history, out_path="training_curve_sl_v3.png"):
 # ==========================================
 # 4. 訓練ループ
 # ==========================================
-def masked_cross_entropy(logits, legal_mask, target, label_smoothing=0.0):
+def masked_cross_entropy(logits, legal_mask, target, label_smoothing=0.0, sample_weight=None):
     """
     合法手だけを台とする交差エントロピー。
 
@@ -430,8 +431,27 @@ def masked_cross_entropy(logits, legal_mask, target, label_smoothing=0.0):
     if label_smoothing > 0.0:
         target_dist = (1.0 - label_smoothing) * target_dist + label_smoothing * legal_mask / n_legal
 
-    loss = -(target_dist * log_probs * legal_mask).sum(dim=-1).mean()
-    return loss, masked
+    per_sample = -(target_dist * log_probs * legal_mask).sum(dim=-1)
+    if sample_weight is None:
+        return per_sample.mean(), masked
+    # 【重み付きにする理由 2026-08-31 / 第二十九章 第 1 項】
+    # 学習データの構成は 打牌 75.7% / 応答 21.2% / 立直 3.06% (大明槓は 0.009%)。
+    # 単純平均だと、麻雀で 1 回の影響が最も大きい立直の判断が
+    # 勾配の 3% しか受け取らない。
+    #
+    # **ただし均等化 (1/頻度、立直に 24.7 倍) は行き過ぎである。**
+    # 第六段で推論時の riichi bias を掃いたところ、+2 (より立直する) は -0.0194 で
+    # 協議の効果量の門 0.02 に届かず、-2 は +0.0900 と大きく悪化した。
+    # これは **SL の立直判断が既にほぼ最適点にある** ことを意味する。
+    # 未学習の頭を重みで直す、という筋書きはここでは成り立たない
+    # (第十三段の pos_weight も E - A = +0.0007 で無効だった)。
+    # だから既定は 1,1,1 (従来と 1 ビットも変わらない) とし、
+    # 変えるときも控えめな値に留める。
+    #
+    # 分母を重みの和にするので、重みを全体に定数倍しても損失の尺度は変わらない
+    # (学習率と交絡させないため)。
+    w = sample_weight.to(per_sample.dtype)
+    return (per_sample * w).sum() / w.sum().clamp(min=1e-6), masked
 
 
 def train_supervised_multitask(
@@ -457,7 +477,19 @@ def train_supervised_multitask(
     no_warmup=False,
     ckpt_minutes=10.0,
     stop_file="sl_stop.flag",
+    dropout=0.30,
+    value_classes=1,
+    decision_weights=None,
 ):
+    # 【第二十九章 第 5 項】dropout を下げる根拠:
+    # 105.7M サンプルに対して 39M パラメータは **欠適合の側**であって過適合ではない。
+    # さらに 0.30 の dropout は RL 側の KL の基準値を 0 でなくしてしまい
+    # (実測 0.14〜0.32)、あちらの診断すべてに雑音を足していた。
+    # この計画の律速は測定なので、計器を汚す設定はそれ自体が損である。
+    # 既定は 0.30 のまま (過去の再現性)。再学習では --dropout 0.05 を渡す。
+    _PLACEMENT = torch.tensor(PLACEMENT_POINTS, dtype=torch.float32)
+    if decision_weights is not None and not torch.is_tensor(decision_weights):
+        decision_weights = torch.tensor(list(decision_weights), dtype=torch.float32)
     # tag を付けると成果物のファイル名がすべて分岐する。
     # 切り分け実験を本番の学習状態に混ぜない (再開もしない / 上書きもしない) ための仕組み。
     suffix = f"_{tag}" if tag else ""
@@ -512,7 +544,16 @@ def train_supervised_multitask(
         pin_memory=True,
     )
 
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, dropout_p=0.30).to(device)
+    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
+                                     dropout_p=dropout, value_classes=value_classes).to(device)
+    print(f"モデル: dropout={dropout} / 価値ヘッド={value_classes} way"
+          + (" (順位分布)" if value_classes > 1 else " (スカラー回帰)"))
+    if value_classes > 1:
+        print("  ★ value_mae の基準が変わります: 混合 (0.5*局収支 + 0.5*ウマ) -> ウマのみ。"
+              "\n    過去の実行の value_mae とは直接比べられません。")
+    if decision_weights is not None:
+        print(f"決定種別の損失重み: 打牌 {decision_weights[0]:.2f} / "
+              f"応答 {decision_weights[1]:.2f} / 立直 {decision_weights[2]:.2f}")
     optimizer = DirectMLSafeAdamW(model.parameters(), lr=lr, weight_decay=1e-2)
 
     # スケジューラは「検証サイクル」ごとに進める (エポックではなく)
@@ -634,14 +675,28 @@ def train_supervised_multitask(
         waits_true = batch["target_waits"].to(device)
 
         logits, value, tenpai, danger, waits = model(state_2d, cond_vec, seq_hist, rl_mode=False)
+        dec = batch["decision_type"].to(device)
+        sw = None
+        if decision_weights is not None:
+            sw = decision_weights.to(device)[dec.clamp(0, len(decision_weights) - 1)]
         loss_policy, masked_logits = masked_cross_entropy(
-            logits, legal, target, label_smoothing=label_smoothing
+            logits, legal, target, label_smoothing=label_smoothing, sample_weight=sw
         )
         # 重み 0 の項は計算グラフに載せない (勾配はどうせ 0 なので、単純に無駄)。
         # 切り分け実験で補助頭だけを止めたいときにも使う。
         zero = torch.zeros((), device=logits.device)
-        loss_value = (directml_safe_huber(value.squeeze(-1), value_true, huber_beta)
-                      if lambda_value else zero)
+        if not lambda_value:
+            loss_value = zero
+        elif model.value_classes == 1:
+            loss_value = directml_safe_huber(value.squeeze(-1), value_true, huber_beta)
+        else:
+            # 【第 5 項】順位 4 分類。目標は target_score_final に入っているウマ
+            # (1.2 / 0.3 / -0.1 / -1.8) で、4 つの離散値なので順位が厳密に復元できる。
+            # 局収支 (target_value) は捨てる: オラクルでも explained variance +0.003 しか
+            # 無く、本質的に予測できない量に容量と勾配を使っていた。
+            rank_true = (batch["target_value_final"].to(device).reshape(-1, 1)
+                         - _PLACEMENT.to(device).reshape(1, -1)).abs().argmin(dim=-1)
+            loss_value = F.cross_entropy(value.float(), rank_true)
         loss_tenpai = (directml_safe_bce_with_logits(tenpai, tenpai_true)
                        if lambda_tenpai else zero)
         loss_danger = (directml_safe_bce_with_logits(danger, danger_true)
@@ -660,7 +715,15 @@ def train_supervised_multitask(
             "danger": float(loss_danger),
             "waits": float(loss_waits),
         }
-        outputs = (masked_logits, target, value.squeeze(-1), value_true, tenpai, tenpai_true, waits, waits_true)
+        # 【value_mae の基準について】4 way のときは期待順位点に戻して測るが、
+        # 比べる相手も target_value_final (ウマ) に変える。
+        # 既定の混合 (0.5*局収支 + 0.5*ウマ) と比べたら別物の比較になる。
+        # **指標の意味が黙って変わるのが一番たちが悪い** ので、
+        # 起動時に一度はっきり印字する (下の「モデル:」の行の直後)。
+        value_scalar = model.expected_placement(value).squeeze(-1)
+        value_ref = (batch["target_value_final"].to(device) if model.value_classes > 1
+                     else value_true)
+        outputs = (masked_logits, target, value_scalar, value_ref, tenpai, tenpai_true, waits, waits_true)
         return total, parts, outputs, logits
 
     # ------------------------------------------------------------------
@@ -1016,6 +1079,15 @@ if __name__ == "__main__":
     ap.add_argument("--max-steps", type=int, default=None,
                     help="この step 数で打ち切る。短い切り分け実験用 "
                          "(--max-samples はエポック数の逆算にしか使われない点に注意)")
+    ap.add_argument("--dropout", type=float, default=0.30,
+                    help="第二十九章 第 5 項。105.7M サンプルに 39M パラメータは欠適合の側で、"
+                         "0.30 は RL の KL 基準値を 0 でなくして診断を汚す。再学習では 0.05")
+    ap.add_argument("--value-classes", type=int, default=1,
+                    help="1 = 従来のスカラー回帰 (既存チェックポイントと互換)。"
+                         "4 = 順位分布 (第二十九章 第 5 項)。局収支は予測不能なので目標を移す")
+    ap.add_argument("--decision-weights", default=None,
+                    help="打牌,応答,立直 の損失重み (例 1,1,3)。既定は等重み=従来どおり。"
+                         "均等化 (1,3.6,24.7) は行き過ぎ — 第六段で立直軸は既にほぼ最適と出ている")
     ap.add_argument("--ckpt-minutes", type=float, default=10.0,
                     help="再開用の状態を保存する間隔 (分)。0 で無効。"
                          "検証のたびの保存とは別に、時間で刻む。異常終了で失うのはこの時間まで")
@@ -1069,6 +1141,10 @@ if __name__ == "__main__":
         no_warmup=args.no_warmup,
         ckpt_minutes=args.ckpt_minutes,
         stop_file=args.stop_file,
+        dropout=args.dropout,
+        value_classes=args.value_classes,
+        decision_weights=([float(x) for x in args.decision_weights.split(",")]
+                          if args.decision_weights else None),
         lambda_value=args.lambda_value,
         lambda_tenpai=args.lambda_tenpai,
         lambda_danger=args.lambda_danger,
