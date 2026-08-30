@@ -17,6 +17,7 @@ from torch import nn
 from tqdm import tqdm
 
 import actions as A
+import suit_symmetry
 from mahjong_env import MultiAgentMahjongEnvWrapper
 from models import (
     DirectMLSafeAdamW,
@@ -46,6 +47,12 @@ def _use_utf8_stdout() -> None:
 
 
 _use_utf8_stdout()
+
+# 【環境変数で渡す理由 2026-08-31】評価の実体は Windows の spawn で起動した
+# 16 本の子で、関数の引数を増やすと親 -> worker -> impl の 3 段すべてを
+# 書き換えることになる。spawn の子はこのモジュールを読み直すので、
+# 環境変数はそのまま伝わる。既定は無効なので、渡さない限り従来と 1 ビットも変わらない。
+_SUIT_SYMMETRIZE = os.environ.get("SUIT_SYMMETRIZE", "") == "1"
 
 
 # 報酬成分を個別に記録する (旧: 1 つのスカラーしか無く、学習を動かしている要因を切り分けられなかった)
@@ -562,7 +569,18 @@ def _evaluation_worker_impl(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, 
 
         with torch.no_grad():
             if current_player == 0:
-                p_out, _ = traced_rl(s_2d, c_vec, seq_h)
+                if _SUIT_SYMMETRIZE:
+                    # 【第十四段 2026-08-31】花色置換 6 通りで出力を対称化する。
+                    # 厳密に等変なモデルは定義により 6 通りに同じ出力を返すので、
+                    # これは第二十九章 第 6 項 (等変を構造に入れる) の収益を
+                    # **再学習せずに** 先取りして測る手段になる。
+                    # val 8 万件の離線実測では打牌 0.7670 -> 0.7698 (McNemar z=4.33)、
+                    # 第二十二章の換算で平均順位 -0.039 に相当した。
+                    # 換算はあくまで換算なので、ここで対局で直接測る。
+                    p_out = suit_symmetry.symmetrized_logits(
+                        lambda a, b, c: traced_rl(a, b, c)[0], s_2d, c_vec, seq_h, t_mask)
+                else:
+                    p_out, _ = traced_rl(s_2d, c_vec, seq_h)
                 if oracle_danger_lambda > 0.0:
                     # 【上界の測定】頭の予測ではなく真の危険度で引く。
                     # 赤 5 (34..36) は 5m/5p/5s (4/13/22) の危険度を写す。
