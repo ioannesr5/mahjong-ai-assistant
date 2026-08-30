@@ -28,6 +28,7 @@ import numpy as np
 from mahjong.shanten import Shanten
 
 import actions as A
+from dealin_value import dealin_points_34
 from feature_extractor import (
     DECISION_DISCARD,
     DECISION_RESPONSE,
@@ -199,6 +200,7 @@ class Sample:
     waits: np.ndarray  # 102 = 3家 × 34
     tenpai: np.ndarray  # 3 = 他家3人の聴牌フラグ
     danger: np.ndarray  # 102 = 3家 × 34 の放銃確率
+    dealin_pt: np.ndarray  # 102 = 3家 × 34 の放銃点数 (点。役無しなら 0)
     score_hand: float = 0.0  # この局の自分の点数変動 / 10000 (稠密だが局所的)
     score_final: float = 0.0  # 半荘終了時の順位点 (ウマ)。これが本来の目的関数
 
@@ -298,11 +300,25 @@ class MjaiReplayParser:
         )
 
     # ---------------- オラクルラベル ----------------
-    def _oracle_labels(self, actor: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """他家 3 人の待ち牌 (102) / 聴牌フラグ (3) / 危険度 (102) を計算する"""
+    def _oracle_labels(self, actor: int):
+        """他家 3 人の 待ち牌 (102) / 聴牌フラグ (3) / 危険度 (102) / 放銃点数 (102)。
+
+        【放銃点数を足した理由 2026-08-31 / 第二十九章 第 3 項】
+        危険度 `waits * (1.0 立直 / 0.6 非立直)` は無次元の代理量で、
+        修正式 `logit - λ * danger` の λ が純粋な魔数になっていた。
+        しかもこの 0.6 は **2 つの別のこと** を 1 つの係数に押し込めていた:
+          (a) 非立直の相手は押してこないかもしれない (押し引きの不確実性)
+          (b) 非立直の相手は **役が無くてロンできない** かもしれない
+        厳密に採点すれば (b) はそのまま解ける (役無しなら 0 点)。
+        (a) は依然として残るが、それは学習側で扱う問題であって
+        ラベルに畳み込むべきものではない。
+
+        費用は 1 サンプルあたり平均 1.8 回の採点 (23 us/回) で無視できる。
+        """
         waits = np.zeros(102, dtype=np.float32)
         tenpai = np.zeros(3, dtype=np.float32)
         danger = np.zeros(102, dtype=np.float32)
+        dealin = np.zeros(102, dtype=np.float32)
         for rel in range(1, 4):
             target = (actor + rel) % 4
             p = self.players[target]
@@ -316,7 +332,11 @@ class MjaiReplayParser:
                 # 不確実性があるため割り引く (単純な事前確率)
                 weight = 1.0 if p.is_riichi else 0.6
                 danger[offset : offset + 34] = w * weight
-        return waits, tenpai, danger
+                dealin[offset : offset + 34] = dealin_points_34(
+                    p.hand, p.melds, p.meld_types, w, p.is_riichi,
+                    self.bakaze, (target - self.oya) % 4, self.dora_indicators,
+                )
+        return waits, tenpai, danger, dealin
 
     # ---------------- サンプル生成 ----------------
     def _emit(
@@ -336,7 +356,7 @@ class MjaiReplayParser:
             seat, decision_type, last_tile, last_actor, drawn_tile, hand_override
         )
         feats = self.extractor.extract(gs)
-        waits, tenpai, danger = self._oracle_labels(seat)
+        waits, tenpai, danger, dealin = self._oracle_labels(seat)
         self.kyoku_samples.append(
             Sample(
                 state_2d=feats["state_2d"],
@@ -351,6 +371,7 @@ class MjaiReplayParser:
                 waits=waits,
                 tenpai=tenpai,
                 danger=danger,
+                dealin_pt=dealin,
             )
         )
 

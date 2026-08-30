@@ -161,6 +161,46 @@ print(f"    パラメータ数 従来 {n_old:,} -> 空間ヘッド {n_new:,} "
       f"({(n_new-n_old)/n_old:+.2%})")
 check("パラメータが増えすぎていない (+5% 以内)", abs(n_new - n_old) / n_old < 0.05)
 
+print("=== 6. 放銃点数の頭と増広 (第 3 項) ===")
+md = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, dealin_head=True)
+md.eval()
+with torch.no_grad():
+    o5 = md(st, cv, sq)
+    o6 = md(st, cv, sq, want_dealin=True)
+check("既定は 5 つ組のまま", len(o5) == 5)
+check("want_dealin で 6 つ組", len(o6) == 6 and tuple(o6[5].shape) == (3, 102))
+check("dealin_head=False なら属性を持たない",
+      not hasattr(SmartMahjongMultiTaskNet(num_blocks=18), "aux_dealin"))
+
+# 増広が dealin を waits と **同じ置換で** 動かすか。
+# ここがずれると「状態と点数ラベルが食い違うサンプル」を量産し、
+# 損失は普通に下がるので後から気付けない。
+from supervised_trainer import SuitPermutationAugmenter  # noqa: E402
+
+rng = np.random.default_rng(3)
+aug = SuitPermutationAugmenter(rng)
+misaligned = 0
+identity = 0
+for trial in range(300):
+    w = torch.zeros(3, 34)
+    d = torch.zeros(3, 34)
+    for seat in range(3):
+        for tid in np.random.default_rng(trial * 3 + seat).choice(34, 2, replace=False):
+            w[seat, tid] = 1.0
+            d[seat, tid] = float(1000 * (tid + 1))     # 牌ごとに違う値にして追跡する
+    s2 = torch.zeros(256, 4, 9)
+    lm = torch.ones(54)
+    sh = torch.full((72,), 272, dtype=torch.int64)
+    _, _, _, w2, _, _, d2 = aug(s2, 0, lm, w.reshape(-1).clone(), w.reshape(-1).clone(),
+                                sh, d.reshape(-1).clone())
+    w2 = w2.reshape(3, 34); d2 = d2.reshape(3, 34)
+    if torch.equal(w2, w):
+        identity += 1
+    if not torch.equal((d2 > 0).float(), w2):
+        misaligned += 1
+check("置換後も点数の台が待ちと一致する", misaligned == 0, f"(ずれ {misaligned}/300)")
+check("恒等でない置換もちゃんと起きている", identity < 200, f"(恒等 {identity}/300)")
+
 print()
 print("=== 結果:", "全部通った" if ok else "★ 落ちた項目がある", "===")
 sys.exit(0 if ok else 1)

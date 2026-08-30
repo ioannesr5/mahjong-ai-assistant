@@ -149,10 +149,17 @@ class SuitPermutationAugmenter:
     def __init__(self, rng: np.random.Generator):
         self.rng = rng
 
-    def __call__(self, state_2d, action, legal_mask, waits, danger, seq_hist):
+    def __call__(self, state_2d, action, legal_mask, waits, danger, seq_hist, dealin=None):
+        """dealin (放銃点数 102) も牌ごとの量なので、同じ置換を掛ける。
+
+        【2026-08-31 に足した】ここを忘れると
+        「状態と点数ラベルが食い違うサンプル」を量産する。
+        旧コードが target_discard しか置換していなかったのと同じ事故になる。
+        None のときは何もしない (schema 4 の h5 との互換)。
+        """
         perm = self.rng.permutation(3)
         if bool((perm == np.arange(3)).all()):
-            return state_2d, action, legal_mask, waits, danger, seq_hist
+            return state_2d, action, legal_mask, waits, danger, seq_hist, dealin
 
         forward, inverse = suit_permutation_tables(perm)
         forward_t = torch.from_numpy(forward)
@@ -183,9 +190,11 @@ class SuitPermutationAugmenter:
         new_mask[34:37] = legal_mask[red_src]
         legal_mask = new_mask
 
-        # --- 待ち牌 / 危険度 (3家 x 34) ---
+        # --- 待ち牌 / 危険度 / 放銃点数 (3家 x 34) ---
         waits = waits.view(3, 34)[:, forward_t].reshape(-1)
         danger = danger.view(3, 34)[:, forward_t].reshape(-1)
+        if dealin is not None:
+            dealin = dealin.view(3, 34)[:, forward_t].reshape(-1)
 
         # --- 系列トークン: token = tile_id*8 + rel*2 + cut。牌 ID 部分だけ置換 ---
         pad = seq_hist == SEQ_PAD_TOKEN
@@ -193,7 +202,7 @@ class SuitPermutationAugmenter:
         rest = seq_hist - tile_ids * 8
         seq_hist = torch.where(pad, seq_hist, inverse_t[tile_ids] * 8 + rest)
 
-        return state_2d, action, legal_mask, waits, danger, seq_hist
+        return state_2d, action, legal_mask, waits, danger, seq_hist, dealin
 
 
 # ==========================================
@@ -213,11 +222,17 @@ class MahjongSupervisedDataset(Dataset):
         with h5py.File(h5_path, "r") as f:
             self.length = f["target_action"].shape[0]
             self.attrs = dict(f.attrs)
-        expected = 4
-        if int(self.attrs.get("schema_version", -1)) != expected:
+            # 【schema 5 で追加 2026-08-31】放銃点数 (第二十九章 第 3 項)。
+            # 4 の h5 にはこの列が無いので、有無を見て分岐する。
+            # **無いときはゼロを返す**のではなく、持っていないことを明示して
+            # 学習側が重みを 0 にできるようにする (ゼロを目標に学習させない)。
+            self.has_dealin = "target_dealin_pt" in f
+        supported = (4, 5)
+        got = int(self.attrs.get("schema_version", -1))
+        if got not in supported:
             raise ValueError(
-                f"{h5_path} の schema_version={self.attrs.get('schema_version')} は "
-                f"想定 ({expected}) と異なります。data_builder.py で作り直してください。"
+                f"{h5_path} の schema_version={got} は "
+                f"想定 {supported} のいずれでもありません。data_builder.py で作り直してください。"
             )
 
     def __len__(self):
@@ -251,10 +266,12 @@ class MahjongSupervisedDataset(Dataset):
         tenpai = torch.from_numpy(f["target_tenpai"][idx].astype(np.float32))
         danger = torch.from_numpy(f["target_danger"][idx].astype(np.float32))
         waits = torch.from_numpy(f["target_waits"][idx].astype(np.float32))
+        dealin = (torch.from_numpy(f["target_dealin_pt"][idx].astype(np.float32))
+                  if self.has_dealin else torch.zeros(102))
 
         if self.is_train:
-            state_2d, action, legal_mask, waits, danger, seq_hist = self.augmenter(
-                state_2d, action, legal_mask, waits, danger, seq_hist
+            state_2d, action, legal_mask, waits, danger, seq_hist, dealin = self.augmenter(
+                state_2d, action, legal_mask, waits, danger, seq_hist, dealin
             )
 
         return {
@@ -269,6 +286,7 @@ class MahjongSupervisedDataset(Dataset):
             "target_tenpai": tenpai,
             "target_danger": danger,
             "target_waits": waits,
+            "target_dealin_pt": dealin,
         }
 
 
@@ -469,6 +487,7 @@ def train_supervised_multitask(
     lambda_tenpai=0.3,
     lambda_danger=0.3,
     lambda_waits=1.0,
+    lambda_dealin=0.0,
     label_smoothing=0.02,
     final_value_weight=0.5,
     seed=20260818,
@@ -547,7 +566,8 @@ def train_supervised_multitask(
 
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
                                      dropout_p=dropout, value_classes=value_classes,
-                                     spatial_heads=spatial_heads).to(device)
+                                     spatial_heads=spatial_heads,
+                                     dealin_head=bool(lambda_dealin)).to(device)
     print(f"モデル: dropout={dropout} / 価値ヘッド={value_classes} way"
           + (" (順位分布)" if value_classes > 1 else " (スカラー回帰)"))
     if value_classes > 1:
@@ -676,7 +696,9 @@ def train_supervised_multitask(
         danger_true = batch["target_danger"].to(device)
         waits_true = batch["target_waits"].to(device)
 
-        logits, value, tenpai, danger, waits = model(state_2d, cond_vec, seq_hist, rl_mode=False)
+        out = model(state_2d, cond_vec, seq_hist, rl_mode=False,
+                    want_dealin=bool(lambda_dealin))
+        logits, value, tenpai, danger, waits = out[:5]
         dec = batch["decision_type"].to(device)
         sw = None
         if decision_weights is not None:
@@ -705,9 +727,21 @@ def train_supervised_multitask(
                        if lambda_danger else zero)
         loss_waits = (directml_safe_weighted_bce(waits, waits_true, waits_pos_weight)
                       if lambda_waits else zero)
+        # 【第二十九章 第 3 項】放銃点数の回帰。目標は log1p(点数/1000)。
+        # 素の点数で回帰すると裾 (最大 18,000、中央 3,900) が損失を支配し、
+        # 頻度の高い 1,000〜3,900 の刻みが潰れる。対数なら「倍率の誤差」を
+        # 等しく罰することになり、押し引きで意味を持つのもそちらの尺度。
+        # 待ちでないマスの目標は 0 (= log1p(0)) なので、
+        # 「危険な牌がどれか」と「それがいくらか」を 1 つの頭が同時に学ぶ。
+        if lambda_dealin:
+            dealin_true = torch.log1p(batch["target_dealin_pt"].to(device) / 1000.0)
+            loss_dealin = directml_safe_huber(out[5], dealin_true, huber_beta)
+        else:
+            loss_dealin = zero
         total = lambda_policy * loss_policy
         for _w, _l in ((lambda_value, loss_value), (lambda_tenpai, loss_tenpai),
-                       (lambda_danger, loss_danger), (lambda_waits, loss_waits)):
+                       (lambda_danger, loss_danger), (lambda_waits, loss_waits),
+                       (lambda_dealin, loss_dealin)):
             if _w:
                 total = total + _w * _l
         parts = {
@@ -716,6 +750,7 @@ def train_supervised_multitask(
             "tenpai": float(loss_tenpai),
             "danger": float(loss_danger),
             "waits": float(loss_waits),
+            "dealin": float(loss_dealin),
         }
         # 【value_mae の基準について】4 way のときは期待順位点に戻して測るが、
         # 比べる相手も target_value_final (ウマ) に変える。
@@ -1089,6 +1124,8 @@ if __name__ == "__main__":
     ap.add_argument("--lambda-value", type=float, default=0.5)
     ap.add_argument("--lambda-tenpai", type=float, default=0.3)
     ap.add_argument("--lambda-danger", type=float, default=0.3)
+    ap.add_argument("--lambda-dealin", type=float, default=0.0,
+                    help="第二十九章 第 3 項。放銃点数 log1p(点/1000) の回帰頭の重み。0 で無効 (既定)。schema 5 の h5 が要る")
     ap.add_argument("--lambda-waits", type=float, default=1.0,
                     help="補助頭の重み。0 にすると方策のみで学習する (切り分け用)")
     ap.add_argument("--no-warmup", action="store_true",
@@ -1171,4 +1208,5 @@ if __name__ == "__main__":
         lambda_tenpai=args.lambda_tenpai,
         lambda_danger=args.lambda_danger,
         lambda_waits=args.lambda_waits,
+        lambda_dealin=args.lambda_dealin,
     )

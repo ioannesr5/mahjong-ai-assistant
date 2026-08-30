@@ -51,7 +51,8 @@ def _use_utf8_stdout() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-SCHEMA_VERSION = 4
+# 5 で target_dealin_pt (放銃点数) を追加した。4 の h5 も読める側で扱う。
+SCHEMA_VERSION = 5
 FEATURE_VERSION = "256ch-v3-decision-context"
 
 # HDF5 データセット名 -> (1 サンプルあたりの形状, dtype)
@@ -68,6 +69,9 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "target_score_final": ((), "float32"),  # 終局順位点 (ウマ) = 本来の目的関数
     "target_tenpai": ((3,), "float32"),
     "target_danger": ((102,), "float32"),
+    # 第二十九章 第 3 項。放銃したときに払う点数 (点)。役無しは 0。
+    # float16 だと 8000 点台の刻みが粗くなるので float32 のままにする。
+    "target_dealin_pt": ((102,), "float32"),
     "target_waits": ((102,), "float32"),
     "game_id": ((), "int32"),
     "kyoku_id": ((), "int16"),
@@ -108,6 +112,7 @@ def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
         "target_score_final": np.array([s.score_final for s in samples], dtype=np.float32),
         "target_tenpai": np.stack([s.tenpai for s in samples]).astype(np.float32),
         "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
+        "target_dealin_pt": np.stack([s.dealin_pt for s in samples]).astype(np.float32),
         "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
         "game_id": np.full(len(samples), game_id, dtype=np.int32),
         "kyoku_id": np.array([s.kyoku_index for s in samples], dtype=np.int16),

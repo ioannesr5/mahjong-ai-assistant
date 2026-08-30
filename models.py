@@ -129,7 +129,7 @@ class SmartMahjongMultiTaskNet(nn.Module):
 
     def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
                  dropout_p=0.30, value_classes=1, spatial_heads=False,
-                 spatial_ctx=64, spatial_width=64):
+                 spatial_ctx=64, spatial_width=64, dealin_head=False):
         super().__init__()
         self.value_classes = value_classes
         self.spatial_heads = spatial_heads
@@ -154,6 +154,7 @@ class SmartMahjongMultiTaskNet(nn.Module):
             )
 
         self.aux_tenpai = build_aux_mlp(1024, 3)      # 牌に紐付かないので常に MLP
+        self.has_dealin_head = dealin_head
 
         if not spatial_heads:
             self.policy_out = nn.Linear(1024, 54)
@@ -201,7 +202,23 @@ class SmartMahjongMultiTaskNet(nn.Module):
             self.aux_danger = build_tile_head(3)       # 3 家 x 34 = 102
             self.aux_waits = build_tile_head(3)
 
-    def forward(self, state_2d, cond_vec, seq_hist, rl_mode=False):
+        if dealin_head:
+            # 【第二十九章 第 3 項】放銃したときに払う点数の回帰。
+            # 出力は **log1p(点数/1000)**。素の点数で回帰すると
+            # 満貫以上の裾 (実測で最大 18,000、中央は 3,900) が損失を支配し、
+            # 頻度の高い 1,000〜3,900 の刻みが潰れる。
+            # 対数にすると「倍率の誤差」を等しく罰することになり、
+            # 押し引きの判断で意味を持つのもそちら側の尺度である。
+            self.aux_dealin = (build_tile_head(3) if spatial_heads
+                               else build_aux_mlp(1024, 102))
+
+    def forward(self, state_2d, cond_vec, seq_hist, rl_mode=False, want_dealin=False):
+        """want_dealin=True のときだけ 6 つ目に放銃点数を返す。
+
+        【なぜ既定を 5 つ組のままにするか 2026-08-31】呼び出し箇所が 20 以上あり、
+        jit.trace も既定で走る。既定の戻り値を変えると全部を書き換えることになる。
+        SL の学習だけが 6 つ目を要るので、そこだけ旗を立てる。
+        """
         out = F.relu(self.bn_init(self.conv_init(state_2d)))
         for block in self.res_blocks:
             out = block(out, cond_vec)
@@ -220,6 +237,9 @@ class SmartMahjongMultiTaskNet(nn.Module):
             p_out = self.policy_out(hidden).to(torch.float32)
             aux_d = self.aux_danger(hidden_aux).to(torch.float32)
             aux_w = self.aux_waits(hidden_aux).to(torch.float32)
+            if want_dealin:
+                return (p_out, v_head, aux_t, aux_d, aux_w,
+                        self.aux_dealin(hidden_aux).to(torch.float32))
             return p_out, v_head, aux_t, aux_d, aux_w
 
         # --- 逐牌の空間ヘッド ---------------------------------------------
@@ -240,9 +260,12 @@ class SmartMahjongMultiTaskNet(nn.Module):
         out_aux = out.detach() if rl_mode else out
         g_aux = self.tile_ctx(hidden_aux)[:, :, None, None].expand(-1, -1, 4, 9)
         feat_aux = torch.cat([out_aux, g_aux], dim=1)
-        aux_d = self.aux_danger(feat_aux).reshape(b, 3, 36)[:, :, :34].reshape(b, 102)
-        aux_w = self.aux_waits(feat_aux).reshape(b, 3, 36)[:, :, :34].reshape(b, 102)
-        return p_out, v_head, aux_t, aux_d.to(torch.float32), aux_w.to(torch.float32)
+        take34 = lambda z: z.reshape(b, 3, 36)[:, :, :34].reshape(b, 102).to(torch.float32)
+        aux_d = take34(self.aux_danger(feat_aux))
+        aux_w = take34(self.aux_waits(feat_aux))
+        if want_dealin:
+            return p_out, v_head, aux_t, aux_d, aux_w, take34(self.aux_dealin(feat_aux))
+        return p_out, v_head, aux_t, aux_d, aux_w
 
     def expected_placement(self, v_head: torch.Tensor) -> torch.Tensor:
         """価値ヘッドの出力 (B, value_classes) -> 期待順位点 (B, 1)。
