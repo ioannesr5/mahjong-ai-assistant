@@ -33,6 +33,14 @@ cd "C:/Users/57680/mahjong-ai-assistant"
 PY=.venv/Scripts/python.exe
 mkdir -p cache
 
+# 【完了マーカーに _idx.npy を使う理由 2026-08-30】
+# open_memmap は最初に **満額のファイルを確保する**。途中で落ちても
+# cache/tr_map.npy は 5.5 GB のまま残り、中身は途中までしか埋まっていない。
+# _map.npy の有無で「済んだ」と判定すると、再開時に **残り 58% がゼロのまま**の
+# 特徴で頭を学習してしまう。数字は出るが全部でたらめになる。
+# 実際に 22:55 に連鎖が落ちたとき、この状態のファイルが残っていた
+# (300,000 件のうち 41.7% しか埋まっていなかった)。
+# _idx.npy は flush の後の最後の一行で書くので、**これがあることが完走の証拠**。
 N_TRAIN=300000
 N_VAL=12000          # precision_probe.py の既定と同じ。O が 0.1692 を再現するか検算するため
 
@@ -45,7 +53,7 @@ echo "=== 番犬を起動 (完了マーカー head_D.pth) ==="
 
 # ---------------------------------------------------------------- 0. 煙試験
 # 本番の前に 2,000 件だけで配管を通す。ここで trunk の写しの検算も走る。
-if ! [ -f cache/smoke_map.npy ]; then
+if ! [ -f cache/smoke_idx.npy ]; then
   echo "=== 0. 煙試験 (2,000 件) $(date +%H:%M:%S) ==="
   $PY -u cache_trunk_features.py --data data_v3/val_dataset.h5 \
       --out cache/smoke --n 2000 --pick linspace > s13_smoke.log 2>&1
@@ -56,13 +64,13 @@ if ! [ -f cache/smoke_map.npy ]; then
 fi
 
 # ---------------------------------------------------------------- 1. val を保存
-if ! [ -f cache/va_map.npy ]; then
+if ! [ -f cache/va_idx.npy ]; then
   echo "=== 1. val を保存 ($N_VAL 件, linspace) $(date +%H:%M:%S) ==="
   $PY -u cache_trunk_features.py --data data_v3/val_dataset.h5 \
       --out cache/va --n $N_VAL --pick linspace > s13_cache_va.log 2>&1
   grep -a "検査\|完了" s13_cache_va.log
 fi
-if ! [ -f cache/va_map.npy ]; then
+if ! [ -f cache/va_idx.npy ]; then
   echo "★ val の保存に失敗した。中止する:"; tail -20 s13_cache_va.log; exit 1
 fi
 
@@ -94,13 +102,13 @@ fi
 echo "配管の検算に合格"
 
 # ---------------------------------------------------------------- 3. 訓練用を保存
-if ! [ -f cache/tr_map.npy ]; then
+if ! [ -f cache/tr_idx.npy ]; then
   echo "=== 3. 訓練用を保存 ($N_TRAIN 件, 無作為) $(date +%H:%M:%S) ==="
   $PY -u cache_trunk_features.py --data data_v3/train_dataset.h5 \
       --out cache/tr --n $N_TRAIN --pick random > s13_cache_tr.log 2>&1
   grep -a "検査\|完了" s13_cache_tr.log
 fi
-if ! [ -f cache/tr_map.npy ]; then
+if ! [ -f cache/tr_idx.npy ]; then
   echo "★ 訓練用の保存に失敗した。中止する:"; tail -20 s13_cache_tr.log; exit 1
 fi
 

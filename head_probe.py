@@ -260,9 +260,25 @@ def evaluate(head, part, device):
 
 # ----------------------------------------------------------------------------- 本体
 def load_cache(prefix, want_ram):
+    """キャッシュを読む。**不完全なものはここで弾く。**
+
+    cache_trunk_features.py は open_memmap で満額のファイルを先に確保するので、
+    途中で落ちても _map.npy は正しい大きさで残る。中身は途中までしか埋まっていない。
+    _idx.npy は最後の一行で書くので、これがあることが完走の証拠になる。
+    無ければ **読まずに止める**。ゼロで埋まった特徴で学習しても数字は出てしまい、
+    後から気付けない。
+    """
+    if not os.path.exists(f"{prefix}_idx.npy"):
+        raise SystemExit(
+            f"★ {prefix}_idx.npy が無い。{prefix} のキャッシュは完走していない。\n"
+            f"  {prefix}_*.npy を消してから cache_trunk_features.py を走らせ直すこと。")
     mm = lambda s: np.load(f"{prefix}_{s}.npy", mmap_mode=None if want_ram else "r")
     d = {"map": mm("map"), "hidden": mm("hidden"),
          "danger": mm("danger"), "waits": mm("waits")}
+    n_idx = len(np.load(f"{prefix}_idx.npy"))
+    if len(d["hidden"]) != n_idx:
+        raise SystemExit(f"★ {prefix}: 特徴 {len(d['hidden']):,} 件に対し "
+                         f"索引 {n_idx:,} 件。食い違っている。")
     return d
 
 

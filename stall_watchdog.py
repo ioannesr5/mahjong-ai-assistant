@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import os
+import re
 import sys
 import time
 
@@ -38,12 +39,26 @@ def matching(pattern: str, with_children: bool = False) -> list[psutil.Process]:
     親だけ見ると、親は result_queue.get() で待っているだけなので
     **正常時でも CPU 0%** になり、番犬が常に誤報する。
     最初に書いたときこれで即座に誤報した。
+
+    【自分を除く理由 2026-08-30】番犬自身の cmdline には
+    `--pattern rl_ppo_trainer` のように **目印そのものが載っている**。
+    除かないと番犬は必ず自分を数え、しかも自分は sleep しているので CPU 0% になる。
+    第十三段で `--pattern "cache_trunk_features|head_probe"` を渡したとき、
+    走行中にもかかわらず「プロセス 3 個 / CPU 0.0% / 停滞の疑い」と誤報して発覚した。
+
+    【正規表現を許す理由】1 本の連鎖で複数のスクリプトが順に走ることがある。
+    `a|b` と書けるようにする。素の目印 (`rl_ppo_trainer`) は
+    そのまま正規表現として解釈しても同じ挙動になる。
     """
+    rx = re.compile(pattern)
+    me = os.getpid()
     out = []
     for p in psutil.process_iter(["name", "cmdline"]):
         try:
+            if p.pid == me:
+                continue
             cl = p.info["cmdline"] or []
-            if any(pattern in c for c in cl):
+            if any(rx.search(c) for c in cl):
                 out.append(p)
                 if with_children:
                     out.extend(p.children(recursive=True))
