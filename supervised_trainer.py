@@ -29,6 +29,7 @@ import argparse
 import csv
 import json
 import os
+import signal
 import sys
 import time
 
@@ -454,6 +455,8 @@ def train_supervised_multitask(
     tag="",
     max_steps=None,
     no_warmup=False,
+    ckpt_minutes=10.0,
+    stop_file="sl_stop.flag",
 ):
     # tag を付けると成果物のファイル名がすべて分岐する。
     # 切り分け実験を本番の学習状態に混ぜない (再開もしない / 上書きもしない) ための仕組み。
@@ -539,6 +542,80 @@ def train_supervised_multitask(
     best_val = float("inf")
     stall = 0
     history = {"train_loss": [], "val_loss": [], "val_metrics": []}
+
+    # ------------------------------------------------------------------
+    # いつでも止めて、続きから再開できるようにする (2026-08-31)
+    #
+    # 【なぜ要るか】この学習は 152 時間かかる。従来は落ちたときのために
+    # 検証のたび (既定 4,000 バッチごと) にしか状態を書いていなかった。
+    # 実測の 192 サンプル/秒・バッチ 256 だと 4,000 バッチは約 1.5 時間で、
+    # **止めたい時に止めると最大 1.5 時間ぶんが消える**。
+    # 途中で電源を使いたい、別の実験を挟みたい、というのは日常的に起きるので、
+    # 止めるのが高く付くと「止めない」という間違った判断に傾く。
+    #
+    # 3 つの経路を用意する。どれも **同じ save_resume_state を通る**:
+    #   1. 目印ファイル (既定 sl_stop.flag) を作る -> 次の確認点で保存して終了
+    #      別の端末から `touch sl_stop.flag` でよいので、遠隔からでも止められる
+    #   2. Ctrl+C            -> 同じ扱い。握り潰さずに 1 回で確実に止める
+    #   3. 時間による定期保存 -> 既定 10 分ごと。異常終了しても失うのは 10 分まで
+    #
+    # 【保存するもの】従来の model / optimizer / scheduler / step / epoch /
+    # best_val / stall に加えて、**history と乱数の状態**も入れる。
+    # history が無いと再開後の学習曲線が途中から始まってしまい、
+    # 乱数が無いと増広の系列がずれて再開が厳密に連続でなくなる。
+    # 古い形式のチェックポイントからも読めるよう、読む側は全部 .get で拾う。
+    _stop_requested = {"flag": False, "why": ""}
+
+    def _on_sigint(signum, _frame):
+        # 2 回目は既定の動作に戻す。保存が固まったときに
+        # 二度と抜けられない、という状態を作らないため。
+        try:
+            signal.signal(signum, signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
+        name = signal.Signals(signum).name
+        _stop_requested["flag"] = True
+        _stop_requested["why"] = name
+        print(f"\n -> [Pause] {name} を受け取りました。次の確認点で保存して終了します。"
+              "\n    (もう一度押すと保存せずに即座に落ちます)")
+
+    # SIGBREAK は Windows の Ctrl+Break。SIGINT (Ctrl+C) と同じ扱いにする。
+    # 【なぜ両方に付けるか】Windows では CTRL_C_EVENT を特定のプロセスにだけ
+    # 送るのが難しく (同じコンソールを共有する全プロセスに飛ぶ)、
+    # CTRL_BREAK_EVENT ならプロセスグループを指定して送れる。
+    # つまり **SIGBREAK 側だけが自動試験で検証できる**。実装は共通なので、
+    # そちらが通れば Ctrl+C 側も同じ経路を通る。
+    for _sig in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, _sig):
+            try:
+                signal.signal(getattr(signal, _sig), _on_sigint)
+            except (ValueError, OSError):
+                pass      # 主スレッド以外では設定できない。その場合は目印ファイルを使う
+
+    def should_stop() -> str:
+        """止める理由を返す。止めないなら空文字。"""
+        if _stop_requested["flag"]:
+            return _stop_requested["why"]
+        if stop_file and os.path.exists(stop_file):
+            return f"目印ファイル {stop_file}"
+        return ""
+
+    def save_resume_state(step, epoch, best_val, stall) -> None:
+        atomic_save(
+            {
+                "step": step,
+                "epoch": epoch,
+                "best_val": best_val,
+                "stall": stall,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "history": history,
+                "torch_rng": torch.get_rng_state(),
+                "numpy_rng": np.random.get_state(),
+            },
+            path_resume,
+        )
 
     def compute_losses(batch):
         state_2d = batch["state_2d"].to(device)
@@ -630,6 +707,18 @@ def train_supervised_multitask(
             start_epoch = int(state.get("epoch", 0))
             best_val = float(state.get("best_val", float("inf")))
             stall = int(state.get("stall", 0))
+            # 【2026-08-31 追加】履歴と乱数も戻す。無い場合 (古い形式) は黙って飛ばす。
+            # 履歴を戻さないと、再開のたびに学習曲線が途中から始まってしまう。
+            if isinstance(state.get("history"), dict) and state["history"].get("train_loss"):
+                history = state["history"]
+                print(f" -> [Resume] 学習曲線の履歴 {len(history['train_loss'])} 点を引き継ぎます")
+            if state.get("torch_rng") is not None:
+                try:
+                    torch.set_rng_state(state["torch_rng"].cpu().to(torch.uint8))
+                    np.random.set_state(state["numpy_rng"])
+                except Exception as exc:
+                    print(f" -> [Warn] 乱数の状態を戻せませんでした ({type(exc).__name__})。"
+                          "増広の系列だけがずれます。学習そのものには影響しません。")
             print(
                 f" -> [Resume] {path_resume} から再開します "
                 f"(step={step:,}, best_val={best_val:.4f})"
@@ -692,6 +781,10 @@ def train_supervised_multitask(
     # it/s はバッチサイズが変わると比較できない
     # (batch 256 で 3.23 it/s = 827 サンプル/秒 < batch 512 で 1.81 it/s = 927 サンプル/秒)。
     throughput_start = time.time()
+    last_ckpt_at = time.time()
+    print(f" -> [Pause] いつでも止められます: `touch {stop_file}` か Ctrl+C。"
+          f"次の確認点 (50 バッチごと) で保存して終了します。"
+          f"\n    定期保存は {ckpt_minutes:g} 分ごと。再開は同じコマンドをもう一度。")
     throughput_samples = 0
     samples_per_sec = 0.0
     # 【必須の計器】勾配ノルム。健全な値は 1〜10。
@@ -749,6 +842,29 @@ def train_supervised_multitask(
                 # 【必須】stop はエポックループの先頭でしか見ていないので、
                 # ここで break しないと現在のエポック (41 万ステップ) を走り切ってしまう。
                 break
+            # --- 一時停止と定期保存 (2026-08-31) -----------------------------
+            # 50 バッチに 1 回だけ確認する。os.path.exists は安いが、
+            # 1 バッチごとに叩くと 41 万回 x エポック数ぶん無駄になる。
+            # 50 バッチは実測で約 1 分なので、止めたいときの待ちとしては十分短い。
+            if step % 50 == 0:
+                why = should_stop()
+                if why:
+                    save_resume_state(step, epoch, best_val, stall)
+                    print(f"\n*** [Pause] {why} により {step:,} ステップで保存して停止します ***")
+                    print("    続きから再開するには、同じコマンドをもう一度実行してください。")
+                    if stop_file and os.path.exists(stop_file):
+                        # 消しておかないと、次の起動が即座にまた止まる
+                        try:
+                            os.remove(stop_file)
+                            print(f"    ({stop_file} は消しました)")
+                        except OSError:
+                            print(f"    ★ {stop_file} を消せませんでした。手で消してください。")
+                    pbar.close()
+                    return
+                if ckpt_minutes and time.time() - last_ckpt_at > ckpt_minutes * 60:
+                    save_resume_state(step, epoch, best_val, stall)
+                    last_ckpt_at = time.time()
+
             if step % 50 == 0:
                 elapsed = time.time() - throughput_start
                 if elapsed > 0:
@@ -844,18 +960,8 @@ def train_supervised_multitask(
                     print(f"   -> 改善なし ({stall}/{patience})")
 
                 # 再開用の学習状態 (最良かどうかに関わらず毎回上書きする)
-                atomic_save(
-                    {
-                        "step": step,
-                        "epoch": epoch,
-                        "best_val": best_val,
-                        "stall": stall,
-                        "model": model.state_dict(),
-                        "optimizer": optimizer.state_dict(),
-                        "scheduler": scheduler.state_dict(),
-                    },
-                    path_resume,
-                )
+                save_resume_state(step, epoch, best_val, stall)
+                last_ckpt_at = time.time()
 
                 if stall >= patience:
                     print(f"*** 早期終了: {step:,} ステップで打ち切り ***")
@@ -910,6 +1016,12 @@ if __name__ == "__main__":
     ap.add_argument("--max-steps", type=int, default=None,
                     help="この step 数で打ち切る。短い切り分け実験用 "
                          "(--max-samples はエポック数の逆算にしか使われない点に注意)")
+    ap.add_argument("--ckpt-minutes", type=float, default=10.0,
+                    help="再開用の状態を保存する間隔 (分)。0 で無効。"
+                         "検証のたびの保存とは別に、時間で刻む。異常終了で失うのはこの時間まで")
+    ap.add_argument("--stop-file", default="sl_stop.flag",
+                    help="このファイルを作ると、次の確認点で保存して綺麗に終了する。"
+                         "同じコマンドを再実行すれば続きから走る。終了時に自動で消す")
     ap.add_argument(
         "--tag", default="",
         help="成果物のファイル名に付ける接尾辞。切り分け実験用 "
@@ -955,6 +1067,8 @@ if __name__ == "__main__":
         tag=args.tag,
         max_steps=args.max_steps,
         no_warmup=args.no_warmup,
+        ckpt_minutes=args.ckpt_minutes,
+        stop_file=args.stop_file,
         lambda_value=args.lambda_value,
         lambda_tenpai=args.lambda_tenpai,
         lambda_danger=args.lambda_danger,
