@@ -212,7 +212,8 @@ class MahjongSupervisedDataset(Dataset):
     """data_builder v3 形式 (state_bin / state_ctx / state_dec) を読む"""
 
     def __init__(self, h5_path: str, is_train: bool = False, seed: int = 0,
-                 chunk_cache_bytes: int = 256 * 1024 * 1024):
+                 chunk_cache_bytes: int = 256 * 1024 * 1024,
+                 limit: int | None = None):
         self.h5_path = h5_path
         self.is_train = is_train
         self.seed = seed
@@ -221,6 +222,20 @@ class MahjongSupervisedDataset(Dataset):
         self.augmenter = None
         with h5py.File(h5_path, "r") as f:
             self.length = f["target_action"].shape[0]
+            # 【limit の意味 2026-08-31】先頭 limit 行だけを使う。第十七段
+            # (同じサンプル予算で「反復回数」だけを変える実験) のために足した。
+            #
+            # **先頭を切って良い理由**: data_builder は対局リストを
+            # rng.permutation(seed=20260818) でシャッフルしてから train/val/test に
+            # 切っている (data_builder.py の 314-325 行)。つまり train の行は
+            # 既に対局単位でランダム順に並んでおり、先頭 N 行は対局の無作為抽出になる。
+            # ファイル名順のまま切っていたら「2024 年前半だけ」になって、
+            # 池の大きさと時期がまざってしまうところだった。
+            if limit is not None:
+                if limit <= 0 or limit > self.length:
+                    raise ValueError(
+                        f"limit={limit} は 1〜{self.length} の範囲外です ({h5_path})")
+                self.length = int(limit)
             self.attrs = dict(f.attrs)
             # 【schema 5 で追加 2026-08-31】放銃点数 (第二十九章 第 3 項)。
             # 4 の h5 にはこの列が無いので、有無を見て分岐する。
@@ -506,6 +521,7 @@ def train_supervised_multitask(
     value_classes=1,
     decision_weights=None,
     spatial_heads=False,
+    train_limit=None,
 ):
     # 【第二十九章 第 5 項】dropout を下げる根拠:
     # 105.7M サンプルに対して 39M パラメータは **欠適合の側**であって過適合ではない。
@@ -537,9 +553,15 @@ def train_supervised_multitask(
         print("訓練デバイス (Device): CPU")
 
     train_ds = MahjongSupervisedDataset(
-        os.path.join(data_dir, "train_dataset.h5"), is_train=True, seed=seed
+        os.path.join(data_dir, "train_dataset.h5"), is_train=True, seed=seed,
+        limit=train_limit,
     )
     val_ds = MahjongSupervisedDataset(os.path.join(data_dir, "val_dataset.h5"), is_train=False)
+    if train_limit:
+        with h5py.File(os.path.join(data_dir, "train_dataset.h5"), "r") as _f:
+            _full = _f["target_action"].shape[0]
+        print(f"★ train を先頭 {len(train_ds):,} 行に制限 (全体 {_full:,} の "
+              f"{len(train_ds)/_full:.1%})")
     print(f"データセット: train={len(train_ds):,} / val={len(val_ds):,}")
     print(f"  feature_version={train_ds.attrs.get('feature_version')} "
           f"builder={str(train_ds.attrs.get('builder_git_hash'))[:8]}")
@@ -586,7 +608,18 @@ def train_supervised_multitask(
     optimizer = DirectMLSafeAdamW(model.parameters(), lr=lr, weight_decay=1e-2)
 
     # スケジューラは「検証サイクル」ごとに進める (エポックではなく)
-    cycles = max(2, (len(train_loader) * epochs) // max(1, val_interval))
+    #
+    # 【なぜ max_steps を見るのか】ここを len(train_loader) * epochs だけで決めていると、
+    # --max-steps で短く打ち切る切り分け実験のとき **warmup が終わる前に走行が終わる**。
+    # 2026-08-31 の第十六段が実際にそうなった: 1 エポック 413,055 ステップ /
+    # val_interval 3,000 -> cycles 137 -> warmup 6 サイクル = 18,000 ステップ。
+    # 予定していた 15,625 ステップの試走は **全区間が warmup 内** で、
+    # 学習率は --lr 1e-4 に一度も到達せず (実測 step 9,000 で 5.05e-05)、
+    # cosine 減衰も一切かからない。構成を比べるどころではない。
+    sched_steps = len(train_loader) * epochs
+    if max_steps:
+        sched_steps = min(sched_steps, int(max_steps))
+    cycles = max(2, sched_steps // max(1, val_interval))
     warmup_cycles = max(1, cycles // 20)
     if no_warmup:
         # 切り分け用: 学習率を lr のまま固定する (warmup も cosine もかけない)
@@ -1157,6 +1190,10 @@ if __name__ == "__main__":
                     help="第二十九章 第 2 項。打牌/danger/waits を trunk の (4,9) 格子に"
                          "1x1 conv で載せる。34 マスがそのまま 34 種の牌なので、"
                          "位置を潰してから線形層で作り直す必要が無い。FLOPs はむしろ減る")
+    ap.add_argument("--train-limit", type=int, default=None,
+                    help="train の先頭 N 行だけを使う。第十七段 (同じサンプル予算で "
+                         "反復回数だけを変える実験) 用。対局は既にシャッフル済みなので "
+                         "先頭 N 行は対局の無作為抽出になる")
     ap.add_argument("--value-classes", type=int, default=1,
                     help="1 = 従来のスカラー回帰 (既存チェックポイントと互換)。"
                          "4 = 順位分布 (第二十九章 第 5 項)。局収支は予測不能なので目標を移す")
@@ -1219,6 +1256,7 @@ if __name__ == "__main__":
         dropout=args.dropout,
         value_classes=args.value_classes,
         spatial_heads=args.spatial_heads,
+        train_limit=args.train_limit,
         decision_weights=([float(x) for x in args.decision_weights.split(",")]
                           if args.decision_weights else None),
         lambda_value=args.lambda_value,
