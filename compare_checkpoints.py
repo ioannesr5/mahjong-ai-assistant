@@ -42,15 +42,34 @@ def pick_device() -> torch.device:
     return torch.device("cpu")
 
 
-def load_model(path: str, device: torch.device, **kw) -> SmartMahjongMultiTaskNet:
+def infer_config(sd: dict) -> dict:
+    """重みの形から構成を読み取る。
+
+    【なぜ CLI の旗にしないか】第十六段の 3 本は構成がそれぞれ違う
+    (base は価値 1 way・空間ヘッド無し、full は 4 way・空間ヘッド有り・補助頭 2 つ)。
+    人が旗を並べると取り違える余地があり、取り違えたまま strict=False で読むと
+    **黙って一部の重みが初期値のまま**になって、意味の無い比較結果が出る。
+    重みそのものから決めれば取り違えようがない。
+    """
+    return dict(
+        value_classes=int(sd["value_head.weight"].shape[0]),
+        spatial_heads=any(k.startswith("tile_ctx.") for k in sd),
+        dealin_head=any(k.startswith("aux_dealin.") for k in sd),
+        outcome_head=any(k.startswith("aux_outcome.") for k in sd),
+    )
+
+
+def load_model(path: str, device: torch.device) -> tuple[SmartMahjongMultiTaskNet, dict]:
     payload = torch.load(path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload.get("model", payload))
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **kw)
-    # strict=True のまま読む。構成の旗がずれていたら **黙って一部を捨てる**のではなく
+    cfg = infer_config(sd)
+    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cfg)
+    # strict=True のまま読む。構成がずれていたら **黙って一部を捨てる**のではなく
     # ここで落ちてほしい (CLAUDE.md 第三条: 検証は間違いが出る所まで届かせる)。
+    # 読めたこと自体が、上で読み取った構成が正しいことの証拠になる。
     model.load_state_dict(sd)
     model.eval().to(device)
-    return model
+    return model, cfg
 
 
 def main() -> None:
@@ -62,18 +81,25 @@ def main() -> None:
     ap.add_argument("--data", default="data_v4/val_dataset.h5")
     ap.add_argument("--n", type=int, default=1_000_000)
     ap.add_argument("--batch", type=int, default=512)
-    ap.add_argument("--value-classes", type=int, default=1)
-    ap.add_argument("--spatial-heads", action="store_true")
-    ap.add_argument("--dropout", type=float, default=0.30)
+    # 構成は重みから読み取るので旗にしない。旗にすると取り違えたときに
+    # **黙って初期値のまま**の重みができて、意味の無い比較結果が出る。
+    # 【なぜ既定が on か】stage17_repetition.sh が既にこのスクリプトを
+    # 引数付きで呼んでおり、走行中なので書き換えられない (CLAUDE.md 第六条)。
+    # 既定を on にしておけば第十七段の呼び出しはそのまま動く。
+    #
+    # 【なぜ切れるようにするか】判定文は **第十七段の問い専用** で、
+    # 「池を大きくすると効く / data_v5 を作る」と書く。第十六段の構成比較に
+    # 同じ道具を使うと、その結論が無関係な比較結果の末尾に印字される。
+    # 実際 2026-08-31 に s16_paired.log でそうなった。
+    ap.add_argument("--no-verdict", dest="verdict", action="store_false",
+                    help="第十七段用の判定文を出さない (別の問いに流用するとき)")
     ap.add_argument("--effect", type=float, default=0.002,
                     help="事前に決めた効果量のしきい値 (打牌精度)")
     cli = ap.parse_args()
 
     device = pick_device()
-    kw = dict(value_classes=cli.value_classes, spatial_heads=cli.spatial_heads,
-              dropout_p=cli.dropout)
-    ma = load_model(cli.ckpt_a, device, **kw)
-    mb = load_model(cli.ckpt_b, device, **kw)
+    ma, cfg_a = load_model(cli.ckpt_a, device)
+    mb, cfg_b = load_model(cli.ckpt_b, device)
 
     ds = MahjongSupervisedDataset(cli.data, is_train=False)
     n = min(cli.n, len(ds))
@@ -81,7 +107,9 @@ def main() -> None:
     idxs = np.linspace(0, len(ds) - 1, n).astype(np.int64)
     print(f"デバイス {device} / {n:,} 件 / {cli.data}")
     print(f"  A = {cli.label_a}  ({cli.ckpt_a})")
+    print(f"      構成 {cfg_a}")
     print(f"  B = {cli.label_b}  ({cli.ckpt_b})")
+    print(f"      構成 {cfg_b}")
 
     cnt = np.zeros(3, dtype=np.int64)
     hit_a = np.zeros(3, dtype=np.int64)
@@ -156,9 +184,13 @@ def main() -> None:
         print("  (打牌で食い違った対が 1 つも無い = 2 つは同じ答えを返している)")
         res[0] = (0.0, 0.0, 0.0, 1.0)
     diff, se, z, p = res[0]
+    if not cli.verdict:
+        print()
+        print("  (--no-verdict: この比較は第十七段の問いではないので判定文は出さない)")
+        return
     print()
     print("=" * 78)
-    print("【判定 — 走らせる前に決めた規則】")
+    print("【判定 — 第十七段の問い (池の大きさ) について、走らせる前に決めた規則】")
     print("=" * 78)
     print(f"  打牌精度の差 B - A = {diff:+.4f} ± {se:.4f}  (z={z:.2f}, 両側 p={p:.2e})")
     print(f"  事前のしきい値: |差| >= {cli.effect:.3f} かつ p < 0.01")

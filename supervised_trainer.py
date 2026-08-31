@@ -1231,6 +1231,15 @@ if __name__ == "__main__":
 
         with h5py.File(os.path.join(args.data, "train_dataset.h5"), "r") as _f:
             n_train = _f["target_action"].shape[0]
+        # 【--train-limit を必ず見ること 2026-08-31】ここを h5 の全行数のままにすると、
+        # 池を絞ったときに **エポック数が実際の池に対して足りなくなる**。
+        # 第十七段で実際に起きた: 池 1057 万に絞ったのに n_train は 1 億 574 万のままで
+        # epochs = round(2.5億 / 1.057億) = 2。1 エポック 41,305 歩 x 2 = 82,610 歩となり、
+        # --max-steps 97,656 に届かないまま打ち切られた。
+        # 結果、同じ予算で比べるはずの 2 本が A 2,115 万 / B 2,500 万サンプルになり、
+        # 「池の大きさ」と「予算」が混ざって実験が成立しなくなる。
+        if args.train_limit:
+            n_train = min(n_train, int(args.train_limit))
         args.epochs = max(1, round(args.max_samples / max(1, n_train)))
         print(
             f"train {n_train:,} サンプル / 予算 {args.max_samples:,} "
