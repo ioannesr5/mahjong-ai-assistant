@@ -56,13 +56,16 @@ MARKS = (
     "stage16_pilot2.sh",
     "stage17_chain.sh",
     "stage17_repetition.sh",
+    "stage18_retrain.sh",
     "supervised_trainer.py",
     "compare_checkpoints.py",
 )
 
 S16_TAGS = ("base", "full", "spat")
 S17_TAGS = ("rep_small", "rep_big")
-LOGS = [f"s16_{t}.log" for t in S16_TAGS] + [f"s17_{t}.log" for t in S17_TAGS]
+S18_TAG = "v4"
+LOGS = ([f"s16_{t}.log" for t in S16_TAGS] + [f"s17_{t}.log" for t in S17_TAGS]
+        + [f"s18_{S18_TAG}.log"])
 
 MAX_RESTARTS = 5
 STALL_MINUTES = 25
@@ -129,6 +132,16 @@ def s17_done() -> bool:
         return False
 
 
+def s18_done() -> bool:
+    """再学習 (約 152 時間) が終わったか。
+
+    印は python が終了コード 0 で抜けた後にシェルが書く s18_done_v4.txt。
+    sl_baseline_frozen_v4.pth の存在では駄目 — **検証のたびに書かれる**ので、
+    走り始めて最初の検証を過ぎた時点で存在してしまう (CLAUDE.md 第五条)。
+    """
+    return done(f"s18_done_{S18_TAG}.txt")
+
+
 def newest_log_mtime() -> float:
     ts = [os.path.getmtime(os.path.join(ROOT, f))
           for f in LOGS if os.path.exists(os.path.join(ROOT, f))]
@@ -160,8 +173,8 @@ def main() -> None:
     warned_stall = False
 
     while True:
-        if s17_done():
-            log("第十七段まで完了を確認。見張りを終える")
+        if s18_done():
+            log("第十八段 (再学習) まで完了を確認。見張りを終える")
             return
 
         marks, ok = alive_marks()
@@ -183,12 +196,13 @@ def main() -> None:
                 warned_stall = True
             else:
                 log(f"{state} / 最終更新 {stalled_min:.0f} 分前 / "
-                    f"16:{'完' if s16_done() else '未'} 17:未")
+                    f"16:{'完' if s16_done() else '未'} "
+                    f"17:{'完' if s17_done() else '未'} 18:未")
             time.sleep(cli.interval)
             continue
 
         # --- 何も生きていない。本当に終わっているのか、落ちたのか ---
-        if s16_done() and s17_done():
+        if s16_done() and s17_done() and s18_done():
             log("全部完了している")
             return
         if restarts >= MAX_RESTARTS:
@@ -202,6 +216,7 @@ def main() -> None:
             log(f"    s16 {t}: {'完了' if done(f's16_done_{t}.txt') else '未完'}")
         for t in S17_TAGS:
             log(f"    s17 {t}: {'完了' if done(f's17_done_{t}.txt') else '未完'}")
+        log(f"    s18 {S18_TAG}: {'完了' if s18_done() else '未完'}")
 
         if not s16_done():
             launch("stage16_pilot2.sh", "stage16_pilot2.log")
@@ -209,8 +224,11 @@ def main() -> None:
             marks2, ok2 = alive_marks()
             if ok2 and "stage17_chain.sh" not in marks2:
                 launch("stage17_chain.sh", "stage17_chain.log")
-        else:
+        elif not s17_done():
             launch("stage17_repetition.sh", "stage17_repetition.log")
+        else:
+            # 再学習は sl_train_state_v4.pth から自動で続く。同じ起動でよい。
+            launch("stage18_retrain.sh", "stage18_retrain.log")
 
         time.sleep(cli.interval)
 
