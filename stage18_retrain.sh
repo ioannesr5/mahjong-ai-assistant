@@ -54,6 +54,12 @@ if [ -f "s18_done_${TAG}.txt" ]; then
   echo "=== 既に完了している。何もしない ==="; exit 0
 fi
 
+# 前回のログを残す。上書きすると v3 との逐次比較の記録が消えるうえ、
+# 追記にするとヘッダ照合が前回のヘッダを拾ってしまう。だから退避する。
+if [ -f "s18_${TAG}.log" ]; then
+  mv "s18_${TAG}.log" "s18_${TAG}.log.$(date +%Y%m%d_%H%M%S)"
+fi
+
 $PY -u supervised_trainer.py \
     --data data_v4 --tag "$TAG" \
     --batch-size 512 --max-samples 250000000 \
@@ -114,6 +120,18 @@ if [ $rc -ne 0 ]; then
   echo "★ 第十八段が終了コード $rc で落ちた $(date +%H:%M:%S)"
   tr '\r' '\n' < "s18_${TAG}.log" | grep -a -v "it/s\]$" | tail -20
   exit 1
+fi
+# 【終了コード 0 は「完了」を意味しない 2026-09-01】
+# supervised_trainer.py は「予算を使い切った」「早期終了した」
+# 「sl_stop.flag で一時停止した」のどれでも 0 を返す。
+# rc だけで印を書いていたので、13.1% (step 54,050) で一時停止しただけの実行を
+# 「=== 第十八段 完了 ===」と記録し、s18_done_v4.txt まで書いてしまった。
+# そのままだと次回は「既に完了している」と言って再開せず、見張りも即座に終了する。
+# ログの終わり方を見て、本当に終わったときだけ印を書く。
+if ! $PY s18_finished.py "s18_${TAG}.log" "$WANT_TOTAL"; then
+  echo "=== 第十八段 中断 $(date +%H:%M:%S) — 完了印は書かない ==="
+  echo "    同じコマンドをもう一度実行すれば sl_train_state_${TAG}.pth から続く。"
+  exit 0
 fi
 date +"%Y-%m-%d %H:%M:%S" > "s18_done_${TAG}.txt"
 echo "=== 第十八段 完了 $(date +%H:%M:%S) ==="

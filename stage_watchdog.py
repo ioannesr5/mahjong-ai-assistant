@@ -173,6 +173,20 @@ def main() -> None:
     warned_stall = False
 
     while True:
+        # 【人が意図して止めたときは、起こさない 2026-09-01】
+        # 利用者が「電脳を使いたい」と言って sl_stop.flag で学習を止めたとき、
+        # 見張りは「プロセスが消えた = 落ちた」と読んで 5 分以内に再開させてしまう。
+        # 実際そうなるので、あの時は見張りを kill して回避した。
+        # この印を見れば、一時停止が 1 手で済む。
+        if os.path.exists(os.path.join(ROOT, "watchdog_stop.flag")):
+            log("watchdog_stop.flag があるので見張りを終える (学習は再開させない)")
+            try:
+                os.remove(os.path.join(ROOT, "watchdog_stop.flag"))
+                log("  (watchdog_stop.flag は消しました)")
+            except OSError:
+                log("  ★ watchdog_stop.flag を消せませんでした。手で消してください")
+            return
+
         if s18_done():
             log("第十八段 (再学習) まで完了を確認。見張りを終える")
             return
