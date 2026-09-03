@@ -46,6 +46,21 @@ TAG=v4
 WANT_EPOCH=206527
 WANT_TOTAL=413054
 
+# 【道具が居ることを、ログに触る前に確かめる 2026-09-04】
+# 見張りを PowerShell の Start-Process から起こしたら、子の PATH に
+# git-bash の /usr/bin が無く、date/mv/tr/grep/sed が軒並み command not found。
+# ヘッダ照合は空文字を掴んで正しく「設定が違う」と止めたが、その手前で
+# **mv が落ちたのに素通りし、`> s18_v4.log` が 18.8 MB の記録を 0 バイトにした**。
+# 環境が壊れているのは「条件が偽」ではない (CLAUDE.md 第三条)。ここで抜ける。
+export PATH="/usr/bin:/bin:$PATH"
+for _c in date mv tr grep sed head seq; do
+  if ! command -v "$_c" > /dev/null 2>&1; then
+    echo "★ $_c が無い。環境が壊れているので、ログに触らずここで止める。"
+    echo "    PATH=$PATH"
+    exit 1
+  fi
+done
+
 echo "=== 第十八段 開始 $(date +%H:%M:%S) ==="
 if ! $PY dataset_ready.py data_v4 > /dev/null 2>&1; then
   echo "★ data_v4 が完成していない。中止する。"; exit 1
@@ -56,8 +71,12 @@ fi
 
 # 前回のログを残す。上書きすると v3 との逐次比較の記録が消えるうえ、
 # 追記にするとヘッダ照合が前回のヘッダを拾ってしまう。だから退避する。
+# 退避に失敗したまま進むと、下の `> s18_v4.log` が前回の記録を消す。
+# 2026-09-04 に実際そうなった (0 バイトになった)。失敗したら進まない。
 if [ -f "s18_${TAG}.log" ]; then
-  mv "s18_${TAG}.log" "s18_${TAG}.log.$(date +%Y%m%d_%H%M%S)"
+  if ! mv "s18_${TAG}.log" "s18_${TAG}.log.$(date +%Y%m%d_%H%M%S)"; then
+    echo "★ 前回のログを退避できなかった。上書きを避けてここで止める。"; exit 1
+  fi
 fi
 
 $PY -u supervised_trainer.py \
