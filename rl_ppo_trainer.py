@@ -549,8 +549,14 @@ def _evaluation_worker_impl(worker_id, rl_sd, sl_sd, num_hanchan, result_queue, 
     if _ORACLE_KEEP < 1.0:
         globals()["_ORACLE_RNG"] = np.random.default_rng(970000 + worker_id)
 
-    rl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
-    sl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
+    # 【構成は重みから読む 2026-09-07】親側 (--eval-only) だけ直しても足りない。
+    # 対局は spawn した子で走り、子は state_dict だけ受け取って
+    # **ここでもう一度モデルを組む**。既定の旗のままだと v4 が strict で落ち、
+    # 1 半荘も走らない。親と同じやり方で重みから構成を決める。
+    rl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
+                                        **infer_net_config(rl_sd)).to(device)
+    sl_model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
+                                        **infer_net_config(sl_sd)).to(device)
     rl_model.load_state_dict(rl_sd)
     sl_model.load_state_dict(sl_sd)
     rl_model.eval()
