@@ -257,6 +257,27 @@ def diagnose_policy_head(sd, dead_ratio=0.5):
     return dead, reference, threshold
 
 
+def infer_net_config(state):
+    """重みの形から、そのチェックポイントを載せるモデルの構成を読み取る。
+
+    【なぜ要るか 2026-09-06】--eval-only は既定の旗でモデルを組んでいた
+    (value_classes=1 / 補助頭なし)。第十八段の再学習 (v4) は
+    value_classes=4 + aux_dealin + aux_outcome なので、そのままでは
+    strict の load_state_dict が落ちて評価できない。
+
+    人が旗を並べて渡す形にはしない。取り違えたまま strict=False で読むと
+    **黙って一部の重みが初期値のまま**になり、意味の無い対局結果が出る。
+    重みそのものから決めれば取り違えようがなく、strict のまま読めたことが
+    構成が正しいことの証拠になる (compare_checkpoints.py と同じ考え方)。
+    """
+    return dict(
+        value_classes=int(state["value_head.weight"].shape[0]),
+        spatial_heads=any(k.startswith("tile_ctx.") for k in state),
+        dealin_head=any(k.startswith("aux_dealin.") for k in state),
+        outcome_head=any(k.startswith("aux_outcome.") for k in state),
+    )
+
+
 def load_policy_state(path):
     """
     チェックポイントからモデル重みを取り出す。
@@ -1421,14 +1442,23 @@ if __name__ == "__main__":
         # 「人間との一致率」は PPO の目的関数ではない (PPO は順位 EV を最大化するために
         # わざと人間から離れる)。強くなったかどうかは SL と直接対局させて測るしかない。
         _dev = torch.device("cpu")
-        _a = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(_dev)
-        _b = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(_dev)
-        _a.load_state_dict(load_policy_state(cli.eval_only)[1])
-        _b.load_state_dict(load_policy_state("sl_baseline_frozen.pth")[1])
+        # 【構成は重みから読む 2026-09-06】既定の旗で組むと、第十八段の v4
+        # (value_classes=4 + 補助頭 2 つ) が strict の load_state_dict で落ちる。
+        # 席 0 と席 1-3 で構成が違ってよい (v4 対 3 x v3 がまさにそれ)。
+        _sa = load_policy_state(cli.eval_only)[1]
+        _sb = load_policy_state("sl_baseline_frozen.pth")[1]
+        _ca, _cb = infer_net_config(_sa), infer_net_config(_sb)
+        _a = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **_ca).to(_dev)
+        _b = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **_cb).to(_dev)
+        # strict のまま。読めたこと自体が構成推定の正しさの証拠になる。
+        _a.load_state_dict(_sa)
+        _b.load_state_dict(_sb)
         _a.eval()
         _b.eval()
         print(f"[Eval-only] {cli.eval_only}  vs  sl_baseline_frozen.pth"
               f"  ({'サンプリング' if cli.eval_sample else '貪欲'}手番)")
+        print(f"  席 0 の構成: {_ca}")
+        print(f"  席 1-3 の構成: {_cb}")
         _res = parallel_evaluate_against_sl(
             _a, _b, total_hanchan=cli.eval_only_hanchan, num_eval_workers=cli.eval_workers,
             eval_sample=cli.eval_sample, danger_lambda=cli.danger_lambda,
