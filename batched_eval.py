@@ -48,7 +48,13 @@ from rl_ppo_trainer import PolicyInferenceWrapper, infer_net_config, load_policy
 
 
 class Slot:
-    """1 本ぶんの対局系列。現行の worker 1 本に対応する。"""
+    """1 本ぶんの対局系列。現行の worker 1 本に対応する。
+
+    【slot_id が種を決める 2026-09-08】種 = base + slot_id*1e6 + idx。
+    過程を分けるときは slot_id をずらして担当を割る (--slot-offset)。
+    こうすると 8 過程 x 32 slot は slot_id 0..255 を隙間なく覆い、
+    種の集合は「1 過程 x 256 slot」と完全に同じになる。
+    """
 
     def __init__(self, slot_id: int, n_games: int, seed_base: int | None):
         self.slot_id = slot_id
@@ -106,7 +112,7 @@ def _stack(slots, device):
 def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
                      seed_base, dump_path=None, danger_lambda=0.0, gate="none",
                      riichi_bias=0.0, call_bias=0.0, gate_threshold=0.5,
-                     progress_every=200):
+                     progress_every=200, slot_offset=0):
     if os.environ.get("SUIT_SYMMETRIZE", "") == "1":
         raise SystemExit("★ SUIT_SYMMETRIZE はこの経路で未対応。黙って無視しない")
     if float(os.environ.get("ORACLE_DEGRADE_KEEP", "1.0")) < 1.0:
@@ -135,9 +141,10 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     print(f"[Batched] {ckpt_a} vs {ckpt_b}")
     print(f"  席 0 の構成: {ca}")
     print(f"  席 1-3 の構成: {cb}")
-    print(f"  slot {n_slots} x {per_slot} 半荘 = {total_hanchan} / 装置 {device}")
+    print(f"  slot {slot_offset}..{slot_offset + n_slots - 1} x {per_slot} 半荘 "
+          f"= {total_hanchan} / 装置 {device}")
 
-    slots = [Slot(i, per_slot, seed_base) for i in range(n_slots)]
+    slots = [Slot(slot_offset + i, per_slot, seed_base) for i in range(n_slots)]
     done_total = 0
     ticks = 0
     t0 = time.perf_counter()
@@ -195,6 +202,10 @@ def main():
     ap.add_argument("--ckpt-b", default="sl_baseline_frozen.pth", help="1-3 席")
     ap.add_argument("--hanchan", type=int, default=5004)
     ap.add_argument("--slots", type=int, default=12)
+    ap.add_argument("--slot-offset", type=int, default=0,
+                    help="担当する slot_id の先頭。過程を分けるときに使う。"
+                         "種 = base + slot_id*1e6 + idx なので、"
+                         "重ならないように割ること")
     ap.add_argument("--device", default="cpu", choices=["cpu", "dml"])
     ap.add_argument("--eval-seed", type=int, default=20260907)
     ap.add_argument("--dump", default=None)
@@ -216,7 +227,8 @@ def main():
     res = batched_evaluate(
         cli.ckpt_a, cli.ckpt_b, cli.hanchan, cli.slots, dev,
         seed_base=cli.eval_seed, dump_path=cli.dump,
-        danger_lambda=cli.danger_lambda, gate=cli.gate)
+        danger_lambda=cli.danger_lambda, gate=cli.gate,
+        slot_offset=cli.slot_offset)
     print(f"[Batched] 結果: {res}")
 
 
