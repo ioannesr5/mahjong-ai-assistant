@@ -1,0 +1,1 @@
+verified eval_r1_v3.csv slots=12 hanchan=240 devices=cpu,dml
