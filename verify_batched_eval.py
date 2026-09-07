@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import subprocess
 import sys
+
+MARK = "batched_eval_verified.txt"
 
 
 def load(path):
@@ -79,6 +82,13 @@ def main():
                     help="物差しを作ったときの worker 数。種の式に入るので揃える")
     ap.add_argument("--hanchan", type=int, default=240)
     ap.add_argument("--ckpt", default="sl_baseline_frozen.pth")
+    # 【両腕とも確かめる 2026-09-08】v3 対 v3 だけ確かめても足りない。
+    # 本番は 0 席に v4 が座る (value_classes=4 + 補助頭 2 つ) ので、
+    # **構成の違う経路が通っていない**。片方だけの確認は穴。
+    ap.add_argument("--ckpt2", default="sl_baseline_frozen_v4.pth",
+                    help="もう一方の腕。本番で 0 席に座る重み")
+    ap.add_argument("--ref2", default="eval_r1_v4.csv",
+                    help="--ckpt2 に対応する物差しの CSV")
     ap.add_argument("--power-ref", default="eval_r1_v4.csv",
                     help="検出力の確認用。物差しと違うはずの CSV")
     ap.add_argument("--devices", default="cpu,dml")
@@ -101,28 +111,50 @@ def main():
         raise SystemExit(f"★ 検出力の確認用 {args.power_ref} が無い。"
                          "空の検査を書かないために必須")
 
-    # --- 1/2. 装置ごとに突き合わせる ----------------------------------------
+    # --- 1/2. 装置ごと・腕ごとに突き合わせる --------------------------------
+    # 腕を 2 つとも回すのは、本番の 0 席が v4 (構成が違う) だから。
+    arms = [(args.ckpt, ref, args.ref, "v3")]
+    try:
+        arms.append((args.ckpt2, load(args.ref2), args.ref2, "v4"))
+    except FileNotFoundError:
+        raise SystemExit(f"★ {args.ref2} が無い。本番で 0 席に座る構成の"
+                         "経路が確かめられない。片腕だけの確認は穴になる")
+
     fail = 0
     for dev in args.devices.split(","):
         dev = dev.strip()
         if not dev:
             continue
-        print()
-        print(f"=== {dev} ===")
-        out = f"verify_batched_{dev}.csv"
-        got = run_batched(args.ckpt, args.hanchan, args.ref_slots,
-                          args.ref_seed, dev, out)
-        nbad, n = compare(f"{dev} 対 物差し", got, ref)
-        if nbad:
-            fail = 1
+        for ckpt, rf, rfname, tag in arms:
+            print()
+            print(f"=== {dev} / {tag} ({ckpt}) 対 {rfname} ===")
+            out = f"verify_batched_{dev}_{tag}.csv"
+            got = run_batched(ckpt, args.hanchan, args.ref_slots,
+                              args.ref_seed, dev, out)
+            nbad, n = compare(f"{dev}/{tag} 対 物差し", got, rf)
+            if nbad:
+                fail = 1
 
     print()
     if fail:
         print("★ 食い違いがある。速いが **別の物差し** になっている。")
         print("  対の比較自体は両腕とも同じ装置なら成立するが、")
         print("  15,012 半荘の履歴とは地続きでなくなる。採用の前に判断が要る。")
+        # 印は消す。前に通っていても、いま食い違うなら通用しない。
+        try:
+            os.remove(MARK)
+            print(f"  {MARK} を消した")
+        except FileNotFoundError:
+            pass
     else:
         print("合格: batched_eval.py は現行の物差しと逐行同じ結果を出す")
+        # 【印は最後に書く】全部通ってから。run_paired_eval.sh はこれが無いと
+        # 本番を回さない (突き合わせ前の「速いだけの別の物差し」で
+        # 数字を作らないため)。
+        with open(MARK, "w", encoding="utf-8") as fh:
+            fh.write(f"verified {args.ref} slots={args.ref_slots} "
+                     f"hanchan={args.hanchan} devices={args.devices}\n")
+        print(f"  {MARK} を書いた")
     return fail
 
 
