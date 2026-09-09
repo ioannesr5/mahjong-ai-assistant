@@ -26,14 +26,28 @@ CKPT_A=${CKPT_A:-sl_baseline_frozen_v4.pth}
 CKPT_B=${CKPT_B:-sl_baseline_frozen.pth}
 PROCS=${PROCS:-8}
 SLOTS=${SLOTS:-32}
-PER=${PER:-141}
-N=$(( PROCS * SLOTS * PER ))      # 108,288
+# 【PER の値に注意 2026-09-10】第二十一段の 108,288 は 3 回 x 36,096 の合計で、
+# 1 回ぶんが PER=141 だった。それをそのまま持ってくると 1 腕 36,096 ——
+# **予め登録した数の 1/3** になる。ここは 1 回で回しきるので PER=423。
+# 起動時のログで 1 腕の半荘数を必ず読むこと (この誤りはそこで見つけた)。
+PER=${PER:-423}
+N=$(( PROCS * SLOTS * PER ))      # 8 x 32 x 423 = 108,288 (予め登録した値)
 BASE=${BASE:-500000000}           # 確認専用。篩い (200000000) と重ならない
 LAM_STAR=${LAM_STAR:-10}
 
 echo "[s23c] 確認段 開始 $(date '+%F %T')"
 echo "[s23c] $CKPT_A (0 席) 対 $CKPT_B (1-3 席)"
 echo "[s23c] λ*=${LAM_STAR} 対 λ=0 / 1 腕 ${N} 半荘 / 種基 ${BASE}"
+
+# 【予め登録した規模と一致するか】ここで落とせば、1/3 の標本で
+# 7 時間走らせてから気付く事故を防げる。
+WANT_N=108288
+if [ "$N" -ne "$WANT_N" ]; then
+  echo "[s23c] ★ 1 腕 ${N} 半荘。予め登録した ${WANT_N} と違う。中止"
+  echo "        PROCS x SLOTS x PER = ${PROCS} x ${SLOTS} x ${PER}"
+  exit 1
+fi
+echo "[s23c] 規模 確認 ${N} = 予め登録した値"
 
 for f in "$CKPT_A" "$CKPT_B" batched_eval.py paired_rank_test.py rank_breakdown.py; do
   if [ ! -f "$f" ]; then echo "[s23c] ★ $f が無い。中止"; exit 1; fi
