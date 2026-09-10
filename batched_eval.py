@@ -26,6 +26,14 @@
 slot を 12、1 slot あたり 417 にすれば第十九段 第 1 回と同じ種の集合になる。
 だから eval_r1_v3.csv と逐行突き合わせられる。
 
+【時間方向にも分けられる 2026-09-10】--idx-offset。第二十三段 確認段の
+λ=10 腕は 40% まで進んだところで **機械が勝手に再起動して** 全部消えた
+(Kernel-Power 109 が 09:30/09:31/09:32 の三回、最終起動 09:32:25)。
+断片は最後まで走ってから初めて CSV を書くので、失ったのは約 3.8 時間ぶん。
+どんな外し方をしても再起動は越えられないので、直すべきは「1 回に賭ける量」。
+idx_offset を 0/141/282 と分ければ 1 回あたり約 1.3 時間になり、
+**種の集合は 423 を一息に回したのと完全に同じ** (種は idx にしか依らない)。
+
 【対応していない旗は黙って無視せず落とす】SUIT_SYMMETRIZE と
 oracle_danger_lambda はこの経路に入れていない。黙って無視すると
 「旗を渡したのに効いていない」という第十三段の事故を繰り返す。
@@ -56,10 +64,12 @@ class Slot:
     種の集合は「1 過程 x 256 slot」と完全に同じになる。
     """
 
-    def __init__(self, slot_id: int, n_games: int, seed_base: int | None):
+    def __init__(self, slot_id: int, n_games: int, seed_base: int | None,
+                 idx_offset: int = 0):
         self.slot_id = slot_id
         self.n_games = n_games
         self.seed_base = seed_base
+        self.idx_offset = int(idx_offset)
         self.env = MultiAgentMahjongEnvWrapper()
         self.done_games = 0
         self.rows = []           # (seed, rank, net)
@@ -72,7 +82,8 @@ class Slot:
     def seed_for(self, idx: int):
         if self.seed_base is None:
             return None
-        return int(self.seed_base) + self.slot_id * 1_000_000 + idx
+        return (int(self.seed_base) + self.slot_id * 1_000_000
+                + self.idx_offset + idx)
 
     @property
     def active(self) -> bool:
@@ -112,7 +123,7 @@ def _stack(slots, device):
 def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
                      seed_base, dump_path=None, danger_lambda=0.0, gate="none",
                      riichi_bias=0.0, call_bias=0.0, gate_threshold=0.5,
-                     progress_every=200, slot_offset=0):
+                     progress_every=200, slot_offset=0, idx_offset=0):
     if os.environ.get("SUIT_SYMMETRIZE", "") == "1":
         raise SystemExit("★ SUIT_SYMMETRIZE はこの経路で未対応。黙って無視しない")
     if float(os.environ.get("ORACLE_DEGRADE_KEEP", "1.0")) < 1.0:
@@ -122,6 +133,18 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     if per_slot * n_slots != total_hanchan:
         raise SystemExit(f"★ {total_hanchan} は slot 数 {n_slots} で割り切れない。"
                          "種の集合がずれるので拒む")
+
+    # 【idx_offset が slot の枠を跨いではいけない 2026-09-10】
+    # 種 = base + slot_id*1e6 + idx_offset + idx。idx_offset + per_slot が
+    # 1e6 を超えると、この slot の後ろのほうの種が **次の slot の先頭と重なる**。
+    # 重なった種は「別の対局のはずが同じ牌山」になり、対応のある検定の
+    # 前提 (種の集合が両腕で同一かつ重複なし) が静かに崩れる。
+    if idx_offset < 0:
+        raise SystemExit(f"★ idx_offset={idx_offset} が負")
+    if idx_offset + per_slot > 1_000_000:
+        raise SystemExit(
+            f"★ idx_offset={idx_offset} + 1 slot あたり {per_slot} が 1e6 を超える。"
+            "次の slot_id の種域に食い込むので拒む")
 
     sa = load_policy_state(ckpt_a)[1]
     sb = load_policy_state(ckpt_b)[1]
@@ -143,8 +166,10 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     print(f"  席 1-3 の構成: {cb}")
     print(f"  slot {slot_offset}..{slot_offset + n_slots - 1} x {per_slot} 半荘 "
           f"= {total_hanchan} / 装置 {device}")
+    print(f"  idx {idx_offset}..{idx_offset + per_slot - 1}")
 
-    slots = [Slot(slot_offset + i, per_slot, seed_base) for i in range(n_slots)]
+    slots = [Slot(slot_offset + i, per_slot, seed_base, idx_offset)
+             for i in range(n_slots)]
     done_total = 0
     ticks = 0
     t0 = time.perf_counter()
@@ -204,8 +229,13 @@ def main():
     ap.add_argument("--slots", type=int, default=12)
     ap.add_argument("--slot-offset", type=int, default=0,
                     help="担当する slot_id の先頭。過程を分けるときに使う。"
-                         "種 = base + slot_id*1e6 + idx なので、"
+                         "種 = base + slot_id*1e6 + idx_offset + idx なので、"
                          "重ならないように割ること")
+    ap.add_argument("--idx-offset", type=int, default=0,
+                    help="担当する idx の先頭。1 腕を時間方向に分割して "
+                         "途中で落ちても失う量を減らすために使う。"
+                         "同じ slot 群で idx_offset を 0/141/282 と分ければ、"
+                         "種の集合は 1 回で 423 を回したのと完全に同じになる")
     ap.add_argument("--device", default="cpu", choices=["cpu", "dml"])
     ap.add_argument("--eval-seed", type=int, default=20260907)
     ap.add_argument("--dump", default=None)
@@ -228,7 +258,7 @@ def main():
         cli.ckpt_a, cli.ckpt_b, cli.hanchan, cli.slots, dev,
         seed_base=cli.eval_seed, dump_path=cli.dump,
         danger_lambda=cli.danger_lambda, gate=cli.gate,
-        slot_offset=cli.slot_offset)
+        slot_offset=cli.slot_offset, idx_offset=cli.idx_offset)
     print(f"[Batched] 結果: {res}")
 
 
