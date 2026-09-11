@@ -1,0 +1,1 @@
+knobs verified K0/K1/K2 x cpu,dml n=240 seed=950000000 (K0 は 20260907)

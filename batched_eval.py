@@ -35,8 +35,16 @@ idx_offset を 0/141/282 と分ければ 1 回あたり約 1.3 時間になり�
 **種の集合は 423 を一息に回したのと完全に同じ** (種は idx にしか依らない)。
 
 【対応していない旗は黙って無視せず落とす】SUIT_SYMMETRIZE と
-oracle_danger_lambda はこの経路に入れていない。黙って無視すると
+ORACLE_DEGRADE_KEEP はこの経路に入れていない。黙って無視すると
 「旗を渡したのに効いていない」という第十三段の事故を繰り返す。
+
+【立直 bias / 鳴き bias / oracle を足した 2026-09-12】第二十五段 (立直 bias を
+v4 で測り直す) と第二十六段 (v4 の oracle 天井) のため。
+bias は包み (PolicyInferenceWrapper) が既に持っていたので CLI を通しただけ。
+oracle は旧経路と同じ順序 —— 包みの出力から真の危険度を引く —— で入れた。
+**どちらも旧経路との逐行一致を verify_batched_knobs.py で確かめてから使う。**
+それまでの λ>0 の評価 (第二十三・二十四段) も旧経路と突き合わせたことは
+一度も無かったので、ついでにそれも確かめる。
 """
 
 from __future__ import annotations
@@ -52,7 +60,8 @@ import actions as A
 from mahjong_env import MultiAgentMahjongEnvWrapper
 from models import SmartMahjongMultiTaskNet
 from reward import rank_of
-from rl_ppo_trainer import PolicyInferenceWrapper, infer_net_config, load_policy_state
+from rl_ppo_trainer import (PolicyInferenceWrapper, _true_danger34,
+                            infer_net_config, load_policy_state)
 
 
 class Slot:
@@ -120,10 +129,25 @@ def _stack(slots, device):
     return s2d, cv, sq, mk
 
 
+def _oracle_corr(grp, shanten_calc, p_out):
+    """群の各局について真の危険度 (54 次元) を作る。
+
+    旧経路と同じ詰め方: 0..33 は牌ごとの危険度、34..36 (赤 5 の打牌) は
+    5m/5p/5s (4/13/22) の危険度を写す、残りは 0。
+    """
+    corr = np.zeros((len(grp), p_out.shape[1]), dtype=np.float32)
+    for i, s in enumerate(grp):
+        d = _true_danger34(s.env, shanten_calc)
+        corr[i, :34] = d
+        corr[i, 34], corr[i, 35], corr[i, 36] = d[4], d[13], d[22]
+    return torch.from_numpy(corr).to(device=p_out.device, dtype=p_out.dtype)
+
+
 def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
                      seed_base, dump_path=None, danger_lambda=0.0, gate="none",
                      riichi_bias=0.0, call_bias=0.0, gate_threshold=0.5,
-                     progress_every=200, slot_offset=0, idx_offset=0):
+                     progress_every=200, slot_offset=0, idx_offset=0,
+                     oracle_danger_lambda=0.0):
     if os.environ.get("SUIT_SYMMETRIZE", "") == "1":
         raise SystemExit("★ SUIT_SYMMETRIZE はこの経路で未対応。黙って無視しない")
     if float(os.environ.get("ORACLE_DEGRADE_KEEP", "1.0")) < 1.0:
@@ -168,6 +192,14 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
           f"= {total_hanchan} / 装置 {device}")
     print(f"  idx {idx_offset}..{idx_offset + per_slot - 1}")
 
+    shanten_oracle = None
+    if oracle_danger_lambda > 0.0:
+        from mahjong.shanten import Shanten
+        shanten_oracle = Shanten()
+        print(f"  oracle danger λ = {oracle_danger_lambda} (上界の測定。真の危険度で引く)")
+    if riichi_bias or call_bias:
+        print(f"  立直 bias {riichi_bias} / 鳴き bias {call_bias}")
+
     slots = [Slot(slot_offset + i, per_slot, seed_base, idx_offset)
              for i in range(n_slots)]
     done_total = 0
@@ -187,6 +219,12 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
                     continue
                 s2d, cv, sq, mk = _stack(grp, device)
                 p_out = w(s2d, cv, sq)[0]
+                if w is wa and oracle_danger_lambda > 0.0:
+                    # 【上界の測定】旧経路 (_evaluation_worker_impl) と同じ順序:
+                    # 包みの出力 (予測 λ と定数の偏りが既に入っている) から
+                    # 真の危険度を λ_oracle 倍だけ引く。席 0 の群だけ。
+                    p_out = p_out - oracle_danger_lambda * _oracle_corr(
+                        grp, shanten_oracle, p_out)
                 masked = p_out + (1.0 - mk) * -1e9
                 acts = torch.argmax(masked, dim=-1).cpu().numpy()
                 for s, a in zip(grp, acts):
@@ -240,6 +278,12 @@ def main():
     ap.add_argument("--eval-seed", type=int, default=20260907)
     ap.add_argument("--dump", default=None)
     ap.add_argument("--danger-lambda", type=float, default=0.0)
+    ap.add_argument("--riichi-bias", type=float, default=0.0,
+                    help="立直宣言の logit に足す定数。0 席だけ。既定 0 = 従来どおり")
+    ap.add_argument("--call-bias", type=float, default=0.0,
+                    help="鳴き (チー/ポン/カン) の logit に足す定数。0 席だけ")
+    ap.add_argument("--oracle-danger-lambda", type=float, default=0.0,
+                    help="真の危険度で打牌 logit を引く (上界の測定専用)。0 席だけ")
     ap.add_argument("--gate", default="none",
                     choices=["none", "tenpai", "value", "turn", "turn_hard"])
     ap.add_argument("--threads", type=int, default=0,
@@ -258,7 +302,9 @@ def main():
         cli.ckpt_a, cli.ckpt_b, cli.hanchan, cli.slots, dev,
         seed_base=cli.eval_seed, dump_path=cli.dump,
         danger_lambda=cli.danger_lambda, gate=cli.gate,
-        slot_offset=cli.slot_offset, idx_offset=cli.idx_offset)
+        riichi_bias=cli.riichi_bias, call_bias=cli.call_bias,
+        slot_offset=cli.slot_offset, idx_offset=cli.idx_offset,
+        oracle_danger_lambda=cli.oracle_danger_lambda)
     print(f"[Batched] 結果: {res}")
 
 
