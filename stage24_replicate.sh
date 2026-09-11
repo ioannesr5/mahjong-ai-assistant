@@ -83,8 +83,81 @@ for B in $BASES; do
 done
 echo "[s24] 種域の上限と重なりなしを確認"
 
+# 【断片名は決め打ちなので一覧は先に作る】走らせる前に作っておけば、
+# 再試行で同じ名前を二度足す事故が起きない。
 LIST=""
-add_list () { if [ -z "$LIST" ]; then LIST="$1"; else LIST="${LIST},$1"; fi }
+K=0
+for BASE in $BASES; do
+  K=$(( K + 1 ))
+  c=0
+  while [ "$c" -lt "$CHUNKS" ]; do
+    p=0
+    while [ "$p" -lt "$PROCS" ]; do
+      f="s24_lam${LAM}_r${K}_p${p}_c${c}.csv"
+      if [ -z "$LIST" ]; then LIST="$f"; else LIST="${LIST},$f"; fi
+      p=$(( p + 1 ))
+    done
+    c=$(( c + 1 ))
+  done
+done
+
+# $1=回 $2=種基 $3=塊。既に行数の合う断片は飛ばすので、
+# 再試行では **落ちた断片だけ** が走る。
+run_chunk () {
+  local kk="$1" base="$2" cc="$3"
+  local ioff=$(( cc * CHUNK_PER ))
+  local pids="" p off out rc got
+  p=0
+  while [ "$p" -lt "$PROCS" ]; do
+    out="s24_lam${LAM}_r${kk}_p${p}_c${cc}.csv"
+    if [ -f "$out" ] && [ "$(wc -l < "$out")" -eq $(( CHUNK_N + 1 )) ]; then
+      p=$(( p + 1 )); continue
+    fi
+    rm -f "$out"
+    off=$(( p * SLOTS ))
+    python batched_eval.py --ckpt-a "$CKPT_A" --ckpt-b "$CKPT_B" \
+      --hanchan "$CHUNK_N" --slots "$SLOTS" --slot-offset "$off" \
+      --idx-offset "$ioff" \
+      --eval-seed "$base" --device dml --danger-lambda "$LAM" \
+      --dump "$out" > "s24_r${kk}_p${p}_c${cc}.out" 2>&1 &
+    pids="$pids $!"
+    p=$(( p + 1 ))
+  done
+  if [ -n "$pids" ]; then
+    echo "[s24]   第 ${kk} 回 塊 ${cc} (idx ${ioff}..$(( ioff + CHUNK_PER - 1 ))) 開始 $(date '+%T')"
+    rc=0
+    for q in $pids; do wait "$q" || rc=1; done
+    if [ "$rc" -ne 0 ]; then
+      # 【tail の書き方に注意 2026-09-11】`tail -6 a b c` は複数ファイルだと
+      # "option used in invalid context" で落ちる。初版がこれで、
+      # **本当の失敗理由を隠してしまった** (実際は DML への .to() が
+      # 起動時に落ちていた)。-n を付ければ複数ファイルでも通る。
+      echo "[s24]   ★ 第 ${kk} 回 塊 ${cc} のどれかが落ちた。各断片の末尾:"
+      for f in s24_r${kk}_p*_c${cc}.out; do
+        echo "   --- $f ---"; tail -n 4 "$f"
+      done
+      return 1
+    fi
+  fi
+  p=0
+  while [ "$p" -lt "$PROCS" ]; do
+    out="s24_lam${LAM}_r${kk}_p${p}_c${cc}.csv"
+    if [ ! -f "$out" ]; then echo "[s24]   ★ $out が無い"; return 1; fi
+    got=$(wc -l < "$out")
+    if [ "$got" -ne $(( CHUNK_N + 1 )) ]; then
+      echo "[s24]   ★ $out が $got 行 (期待 $(( CHUNK_N + 1 )))"; return 1
+    fi
+    p=$(( p + 1 ))
+  done
+  rm -f s24_r${kk}_p*_c${cc}.out
+  return 0
+}
+
+# 【なぜ再試行を入れるか 2026-09-11】第 3 回 塊 0 で、8 本のうち 1 本だけが
+# 起動時に DirectML への .to() で落ちた (他の 7 本は完走)。
+# 一過性の 1 本のために 4 時間の作業を全部止めるのは高い。
+# 上限 2 回。既に書けている断片は飛ばすので、再試行は落ちた分だけ走る。
+TRIES=${TRIES:-2}
 
 K=0
 for BASE in $BASES; do
@@ -93,47 +166,20 @@ for BASE in $BASES; do
   echo "[s24] ===== 第 ${K} 回 (種基 ${BASE}) $(date '+%T') ====="
   c=0
   while [ "$c" -lt "$CHUNKS" ]; do
-    ioff=$(( c * CHUNK_PER ))
-    pids=""
-    p=0
-    while [ "$p" -lt "$PROCS" ]; do
-      out="s24_lam${LAM}_r${K}_p${p}_c${c}.csv"
-      add_list "$out"
-      if [ -f "$out" ] && [ "$(wc -l < "$out")" -eq $(( CHUNK_N + 1 )) ]; then
-        p=$(( p + 1 )); continue
+    t=1
+    while : ; do
+      if run_chunk "$K" "$BASE" "$c"; then
+        echo "[s24]   第 ${K} 回 塊 ${c} 完了 $(date '+%T')"
+        break
       fi
-      rm -f "$out"
-      off=$(( p * SLOTS ))
-      python batched_eval.py --ckpt-a "$CKPT_A" --ckpt-b "$CKPT_B" \
-        --hanchan "$CHUNK_N" --slots "$SLOTS" --slot-offset "$off" \
-        --idx-offset "$ioff" \
-        --eval-seed "$BASE" --device dml --danger-lambda "$LAM" \
-        --dump "$out" > "s24_r${K}_p${p}_c${c}.out" 2>&1 &
-      pids="$pids $!"
-      p=$(( p + 1 ))
-    done
-    if [ -n "$pids" ]; then
-      echo "[s24]   第 ${K} 回 塊 ${c} (idx ${ioff}..$(( ioff + CHUNK_PER - 1 ))) 開始 $(date '+%T')"
-      rc=0
-      for q in $pids; do wait "$q" || rc=1; done
-      if [ "$rc" -ne 0 ]; then
-        echo "[s24] ★ 第 ${K} 回 塊 ${c} のどれかが落ちた:"
-        tail -6 s24_r${K}_p*_c${c}.out
+      if [ "$t" -ge "$TRIES" ]; then
+        echo "[s24] ★ 第 ${K} 回 塊 ${c} が ${TRIES} 回とも失敗。中止"
         exit 1
       fi
-      echo "[s24]   第 ${K} 回 塊 ${c} 完了 $(date '+%T')"
-    fi
-    p=0
-    while [ "$p" -lt "$PROCS" ]; do
-      out="s24_lam${LAM}_r${K}_p${p}_c${c}.csv"
-      if [ ! -f "$out" ]; then echo "[s24] ★ $out が無い"; exit 1; fi
-      got=$(wc -l < "$out")
-      if [ "$got" -ne $(( CHUNK_N + 1 )) ]; then
-        echo "[s24] ★ $out が $got 行 (期待 $(( CHUNK_N + 1 )))"; exit 1
-      fi
-      p=$(( p + 1 ))
+      echo "[s24]   ${t} 回目が失敗。30 秒待って残りだけ再試行する"
+      sleep 30
+      t=$(( t + 1 ))
     done
-    rm -f s24_r${K}_p*_c${c}.out
     c=$(( c + 1 ))
   done
 done

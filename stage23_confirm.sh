@@ -145,8 +145,13 @@ run_arm () {   # $1=λ
       rc=0
       for q in $pids; do wait "$q" || rc=1; done
       if [ "$rc" -ne 0 ]; then
-        echo "[s23c] ★ λ=$lam 塊 ${c} のどれかが落ちた:"
-        tail -6 ${stem}_p*_c${c}.out
+        # 【tail の書き方 2026-09-11】`tail -6 a b c` は複数ファイルだと
+        # "option used in invalid context" で落ち、**本当の失敗理由を隠す**。
+        # 第二十四段でこれに当たった。-n を付ければ複数でも通る。
+        echo "[s23c] ★ λ=$lam 塊 ${c} のどれかが落ちた。各断片の末尾:"
+        for f in ${stem}_p*_c${c}.out; do
+          echo "   --- $f ---"; tail -n 4 "$f"
+        done
         PARTS=""; return 1
       fi
       echo "[s23c]   λ=$lam 塊 ${c} 完了 $(date '+%T')"
