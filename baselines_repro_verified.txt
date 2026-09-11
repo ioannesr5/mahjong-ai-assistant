@@ -1,0 +1,1 @@
+baselines reproduced: s23c_lam10, s24_lam10, s21_a_lam0 (320 半荘ずつ、逐行一致)
