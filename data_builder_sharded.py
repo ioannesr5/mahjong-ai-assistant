@@ -66,7 +66,9 @@ MANIFEST = "build_manifest.json"
 CONFIG = "build_config.json"
 # 分片の中身に効くソース。これが変われば同じ分片は作れないので、再開を拒む
 CODE_FILES = ("data_builder.py", "data_builder_sharded.py", "mjai_parser.py",
-              "feature_extractor.py", "state_codec.py", "actions.py")
+              "feature_extractor.py", "state_codec.py", "actions.py",
+              # 特徴量 v2 (2026-09-16)。shanten_tables.npz はここの shanten_fast.py の摘要で作り直される
+              "feature_extractor_v2.py", "hand_efficiency.py", "shanten_fast.py")
 
 
 def list_logs(d: str) -> list[str]:
@@ -220,7 +222,8 @@ class Stopper:
         return ""
 
 
-def _worker_init_quiet(call_negative_rate: float, seed: int, skill_path: str | None) -> None:
+def _worker_init_quiet(call_negative_rate: float, seed: int, skill_path: str | None,
+                       features: str = "v1") -> None:
     """子は Ctrl+C を無視する。止めるのは親の役目 (子が先に死ぬと分片の途中で壊れる)。"""
     for name in ("SIGINT", "SIGBREAK"):
         if hasattr(signal, name):
@@ -228,10 +231,15 @@ def _worker_init_quiet(call_negative_rate: float, seed: int, skill_path: str | N
                 signal.signal(getattr(signal, name), signal.SIG_IGN)
             except (ValueError, OSError):
                 pass
-    DB._worker_init(call_negative_rate, seed, skill_path)
+    DB._worker_init(call_negative_rate, seed, skill_path, features)
 
 
-def shard_status(path: str, split: str, k: int, files: list[str], first_game: int) -> str:
+def state_column(features: str) -> str:
+    return "state_u8" if features == "v2" else "state_bin"
+
+
+def shard_status(path: str, split: str, k: int, files: list[str], first_game: int,
+                 features: str = "v1") -> str:
     """本名の分片が今回の計画どおりの完成品か。'ok' または 'bad:<理由>'。"""
     try:
         with h5py.File(path, "r") as f:
@@ -245,7 +253,9 @@ def shard_status(path: str, split: str, k: int, files: list[str], first_game: in
                 (int(a.get("shard_num_games", -1)) == len(files), "対局数違い"),
                 (str(a.get("shard_order_sha256")) == ordered_digest(files), "対局の並び違い"),
                 ("report" in a and json.loads(a["report"])["num_samples"] == n, "行数と報告が違う"),
-                (all(f[name].shape[0] == n for name in DB.FIELDS), "列ごとの行数が揃わない"),
+                (str(a.get("feature_version")) == DB.version_meta(features)["feature_version"], "特徴量の版違い"),
+                (all(name in f and f[name].shape[0] == n for name in DB.fields_for(features)),
+                 "列ごとの行数が揃わない"),
             ]
     except Exception as exc:
         return f"bad:開けない ({type(exc).__name__})"
@@ -256,13 +266,13 @@ def shard_status(path: str, split: str, k: int, files: list[str], first_game: in
 
 
 def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_every,
-                meta, stopper):
+                meta, stopper, features: str = "v1"):
     """1 分片を作る。止める合図が来たら途中の分片を捨てて None を返す。"""
     final = os.path.join(out_dir, shard_name(split, k))
     tmp = final + ".tmp"
     if os.path.exists(tmp):
         os.remove(tmp)                   # 前回途中で止まった分片。未完成の中間物
-    writer = DB.DatasetWriter(tmp, compression=compression)
+    writer = DB.DatasetWriter(tmp, compression=compression, fields=DB.fields_for(features))
     failures: Counter = Counter()
     next_verify = 0
     items = [(first_game + i, p) for i, p in enumerate(files)]
@@ -273,9 +283,14 @@ def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_
         else:
             writer.append(arrays)
             if writer.n >= next_verify:
-                restored = DB.unpack_state(arrays["state_bin"][0], arrays["state_ctx"][0],
-                                           arrays["state_dec"][0])
-                assert restored.shape == (256, 4, 9), restored.shape
+                if features == "v2":
+                    from feature_extractor_v2 import to_model_input
+                    restored = to_model_input(arrays["state_u8"][0])
+                    assert restored.shape == (130, 4, 9), restored.shape
+                else:
+                    restored = DB.unpack_state(arrays["state_bin"][0], arrays["state_ctx"][0],
+                                               arrays["state_dec"][0])
+                    assert restored.shape == (256, 4, 9), restored.shape
                 next_verify = writer.n + verify_every
         stopper.tick()
         # 最後の対局まで書けたなら、合図があっても分片は完成させる (境界で止まる)
@@ -293,7 +308,7 @@ def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_
     return {"rows": report["num_samples"], "failures": dict(failures)}
 
 
-def assemble_split(out_dir: str, split: str, shard_list, meta: dict) -> dict:
+def assemble_split(out_dir: str, split: str, shard_list, meta: dict, features: str = "v1") -> dict:
     """全分片を VDS で 1 本に見せる。作った後、各分片の先頭行と末尾行を VDS から読み戻して照合する。"""
     rows, reports = [], []
     for k, _files, _first in shard_list:
@@ -317,7 +332,7 @@ def assemble_split(out_dir: str, split: str, shard_list, meta: dict) -> dict:
     all_files = [p for _k, fl, _f in shard_list for p in fl]
 
     with h5py.File(tmp, "w") as f:
-        for name, (shape, dtype) in DB.FIELDS.items():
+        for name, (shape, dtype) in DB.fields_for(features).items():
             lay = h5py.VirtualLayout(shape=(total, *shape), dtype=dtype)
             o = 0
             for (k, _fl, _f), n in zip(shard_list, rows):
@@ -340,7 +355,7 @@ def assemble_split(out_dir: str, split: str, shard_list, meta: dict) -> dict:
         for (k, _fl, _f), n in zip(shard_list, rows):
             if n:
                 with h5py.File(os.path.join(out_dir, shard_name(split, k)), "r") as g:
-                    for name in ("target_action", "state_bin", "game_id"):
+                    for name in ("target_action", state_column(features), "game_id"):
                         for i in (0, n - 1):
                             if not np.array_equal(f[name][o + i], g[name][i]):
                                 raise SystemExit(f"★ {split} 分片 {k} の {name}[{i}] が VDS と合わない")
@@ -382,8 +397,9 @@ def run(cli) -> int:
         "logs": _key(cli.logs), "preserve": info.get("preserve"),
         "no_preserve_split": cli.no_preserve_split, "seed": cli.seed, "shard_games": S,
         "compression": cli.compression, "call_negative_rate": cli.call_negative_rate,
-        "skill_index": cli.skill_index, "schema_version": DB.SCHEMA_VERSION,
-        "feature_version": DB.FEATURE_VERSION, "code_sha256": code_digest(),
+        "skill_index": cli.skill_index,
+        "schema_version": DB.version_meta(cli.features)["schema_version"],
+        "feature_version": DB.version_meta(cli.features)["feature_version"], "code_sha256": code_digest(),
         "plan_order_sha256": {sp: ordered_digest(plan[sp]) for sp in SPLITS},
         "games": {sp: len(plan[sp]) for sp in SPLITS},
     }))
@@ -412,7 +428,7 @@ def run(cli) -> int:
         for k, fl, first in shards[sp]:
             p = os.path.join(cli.out, shard_name(sp, k))
             if os.path.exists(p):
-                st = shard_status(p, sp, k, fl, first)
+                st = shard_status(p, sp, k, fl, first, cli.features)
                 if st == "ok":
                     done += 1
                 else:
@@ -436,7 +452,7 @@ def run(cli) -> int:
         print(f"★ 起動時点で {cli.stop_file} がある。消してから実行すること")
         return EXIT_ERROR
 
-    meta = {"schema_version": DB.SCHEMA_VERSION, "feature_version": DB.FEATURE_VERSION,
+    meta = {**DB.version_meta(cli.features),
             "action_space": "pymahjong-54", "builder_git_hash": DB.git_hash(),
             "builder": "data_builder_sharded", "build_time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "seed": cli.seed, "call_negative_rate": cli.call_negative_rate}
@@ -444,7 +460,7 @@ def run(cli) -> int:
     if done < total:
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=cli.workers, initializer=_worker_init_quiet,
-                      initargs=(cli.call_negative_rate, cli.seed, cli.skill_index)) as pool:
+                      initargs=(cli.call_negative_rate, cli.seed, cli.skill_index, cli.features)) as pool:
             for sp in SPLITS:
                 for k, fl, first in shards[sp]:
                     if os.path.exists(os.path.join(cli.out, shard_name(sp, k))):
@@ -454,7 +470,7 @@ def run(cli) -> int:
                         return _paused(cli, why, done, total)
                     t0 = time.time()
                     res = build_shard(pool, sp, k, fl, first, cli.out, compression,
-                                      cli.verify_every, meta, stopper)
+                                      cli.verify_every, meta, stopper, cli.features)
                     if res is None:
                         return _paused(cli, stopper(), done, total)
                     done += 1
@@ -468,7 +484,7 @@ def run(cli) -> int:
     summary = {}
     for sp in SPLITS:
         if shards[sp]:
-            summary[sp] = assemble_split(cli.out, sp, shards[sp], meta)
+            summary[sp] = assemble_split(cli.out, sp, shards[sp], meta, cli.features)
             print(f"[組立] {sp}_dataset.h5: {summary[sp]['rows']:,} 行 / {len(shards[sp])} 片", flush=True)
 
     atomic_write_json(man_path, {
@@ -502,6 +518,8 @@ def main() -> int:
     ap.add_argument("--stop-file", default="build_stop.flag",
                     help="このファイルを作ると今の分片を捨てて止まる (終了コード 3)")
     ap.add_argument("--debug-stop-after-games", type=int, default=0, help="試験専用")
+    ap.add_argument("--features", default="v1", choices=["v1", "v2"],
+                    help="特徴量の版。v2 は 特征v2规格.md (schema 6、ラベル修正込み)")
     cli = ap.parse_args()
     return run(cli)
 

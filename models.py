@@ -73,10 +73,12 @@ class DirectMLSafeTransformerLayer(nn.Module):
 
 
 class DiscardSequenceEncoder(nn.Module):
-    def __init__(self, vocab_size=273, embed_dim=256, num_heads=8, num_layers=4):
+    def __init__(self, vocab_size=273, embed_dim=256, num_heads=8, num_layers=4, max_len=100):
         super().__init__()
-        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=272)
-        self.pos_embedding = nn.Parameter(torch.zeros(1, 100, embed_dim))
+        # 【特徴量 v2 2026-09-16】填充符は語彙の最後 (v1: 273-1=272 / v2: 991-1=990)、
+        # 位置埋め込みの長さは引数。既定値では従来と 1 ビットも変わらない
+        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=vocab_size - 1)
+        self.pos_embedding = nn.Parameter(torch.zeros(1, max_len, embed_dim))
         self.layers = nn.ModuleList(
             [DirectMLSafeTransformerLayer(embed_dim, num_heads, embed_dim * 4, dropout=0.1) for _ in range(num_layers)]
         )
@@ -111,6 +113,40 @@ PLACEMENT_POINTS = (1.2, 0.3, -0.1, -1.8)
 # 赤 5 の牌 id。5m=4, 5p=13, 5s=22。actions.py の 34..36 に対応する。
 RED5_TILE_IDS = (4, 13, 22)
 
+# 入力の版ごとの (入力通道, 条件次元, 系列語彙, 系列長)。特征v2规格.md 第六節
+FEATURE_ARCH = {
+    "v1": dict(input_channels=256, cond_dim=16, seq_vocab=273, seq_len=100),
+    "v2": dict(input_channels=130, cond_dim=66, seq_vocab=991, seq_len=128),
+}
+
+
+def infer_arch_config(sd: dict) -> dict:
+    """重みの形から構成を **入力の形まで含めて** 読み取る (人が旗で渡すと取り違える)。
+
+    返り値はそのまま SmartMahjongMultiTaskNet(**cfg) に渡せる。
+    """
+    blocks = {int(k.split(".")[1]) for k in sd if k.startswith("res_blocks.")}
+    return dict(
+        input_channels=int(sd["conv_init.weight"].shape[1]),
+        cond_dim=int(sd["res_blocks.0.film_gen.weight"].shape[1]),
+        seq_vocab=int(sd["seq_encoder.embedding.weight"].shape[0]),
+        seq_len=int(sd["seq_encoder.pos_embedding"].shape[1]),
+        num_blocks=len(blocks),
+        value_classes=int(sd["value_head.weight"].shape[0]),
+        spatial_heads=any(k.startswith("tile_ctx.") for k in sd),
+        dealin_head=any(k.startswith("aux_dealin.") for k in sd),
+        outcome_head=any(k.startswith("aux_outcome.") for k in sd),
+    )
+
+
+def feature_version_of(cfg: dict) -> str:
+    """構成から入力の版 ("v1" / "v2") を決める。どちらにも合わなければ例外 (黙って別の抽出器を使わない)。"""
+    key = {k: cfg[k] for k in ("input_channels", "cond_dim", "seq_vocab", "seq_len")}
+    for version, arch in FEATURE_ARCH.items():
+        if key == arch:
+            return version
+    raise ValueError(f"入力の形 {key} はどの特徴量の版にも合わない")
+
 
 class SmartMahjongMultiTaskNet(nn.Module):
     """
@@ -130,7 +166,7 @@ class SmartMahjongMultiTaskNet(nn.Module):
     def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
                  dropout_p=0.30, value_classes=1, spatial_heads=False,
                  spatial_ctx=64, spatial_width=64, dealin_head=False,
-                 outcome_head=False):
+                 outcome_head=False, seq_len=100):
         super().__init__()
         self.value_classes = value_classes
         self.spatial_heads = spatial_heads
@@ -141,7 +177,8 @@ class SmartMahjongMultiTaskNet(nn.Module):
         )
 
         self.cnn_proj = nn.Sequential(nn.Linear(256 * 4 * 9, 1024), nn.LayerNorm(1024), nn.ReLU(inplace=True))
-        self.seq_encoder = DiscardSequenceEncoder(vocab_size=seq_vocab, embed_dim=256, num_heads=8, num_layers=4)
+        self.seq_encoder = DiscardSequenceEncoder(vocab_size=seq_vocab, embed_dim=256, num_heads=8, num_layers=4,
+                                                  max_len=seq_len)
         self.cross_attention = MahjongBeliefCrossAttention(cnn_dim=1024, seq_dim=256, num_heads=8, dropout_p=dropout_p)
         self.fusion_fc = nn.Sequential(
             nn.Linear(1024, 1024), nn.LayerNorm(1024), nn.ReLU(inplace=True), nn.Dropout(p=dropout_p)

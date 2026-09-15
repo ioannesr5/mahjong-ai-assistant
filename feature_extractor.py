@@ -109,6 +109,10 @@ class PlayerState:
     meld_types: list[str] = field(default_factory=list)  # 追加: "chi", "pon", "ankan", "minkan"
     is_riichi: bool = False
     riichi_turn: int = -1
+    # 【v2 特徴量用の欄 2026-09-16】この抽出器 (v1) は読まない。既定の空リストなら v1 の出力は 1 ビットも変わらない。
+    # 定義は 特征v2规格.md。discard_called は捨て牌ごとに「鳴かれたか」、meld_taken は副露ごとに「他家から取った牌」
+    discard_called: list[bool] = field(default_factory=list)
+    meld_taken: list = field(default_factory=list)
 
 
 # 決定タイプ (チャネル 223 / seq とは別に、どの種類の判断を求められているかを明示する)
@@ -140,6 +144,10 @@ class MahjongGameState:
     last_action_tile: str | None = None  # 直前に打たれた/鳴き対象の牌
     last_action_actor: int | None = None  # その牌を打ったプレイヤー (絶対座席)
     drawn_tile: str | None = None  # 自分がいまツモった牌
+
+    # 【v2 特徴量用 2026-09-16】局内の事件列 (打牌・鳴き・立直宣言・ドラ表示)。v1 は読まない。
+    # 要素の形は feature_extractor_v2.EV_* を参照
+    events: list = field(default_factory=list)
 
 
 class MahjongFeatureExtractor256:

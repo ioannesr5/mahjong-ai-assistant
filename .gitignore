@@ -128,6 +128,10 @@ experiments/logs/
 # 手で取った退避コピー (コミットしない)
 *.bak
 
+# shanten_fast.py が初回に作る表 (約 2 MB)。ソースの摘要と照合して自動で作り直すので追跡しない
+shanten_tables.npz
+shanten_tables.npz.tmp.npz
+
 # 対局評価の半荘ごとの記録は **結論の生証拠** なので、
 # *.csv を一律に無視せず明示的に追跡する。ここに書くのは覚え書き:
 #   dump_*    種 20260828 (lambda の選抜に使った牌山)

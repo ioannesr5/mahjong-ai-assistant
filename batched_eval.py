@@ -172,6 +172,12 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
 
     sa = load_policy_state(ckpt_a)[1]
     sb = load_policy_state(ckpt_b)[1]
+    # 【2026-09-16】環境が作るのは v1 の特徴量だけ。v2 のモデルを載せると入力の形が合わない
+    from models import feature_version_of, infer_arch_config
+    for _path, _sd in ((ckpt_a, sa), (ckpt_b, sb)):
+        _fv = feature_version_of(infer_arch_config(_sd))
+        if _fv != "v1":
+            raise SystemExit(f"★ {_path} は特徴量 {_fv} のモデル。環境側の v2 抽出はまだ繋いでいない")
     ca, cb = infer_net_config(sa), infer_net_config(sb)
     ma = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **ca).to(device)
     mb = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cb).to(device)

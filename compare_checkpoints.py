@@ -62,6 +62,12 @@ def infer_config(sd: dict) -> dict:
 def load_model(path: str, device: torch.device) -> tuple[SmartMahjongMultiTaskNet, dict]:
     payload = torch.load(path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload.get("model", payload))
+    from models import feature_version_of, infer_arch_config
+    fv = feature_version_of(infer_arch_config(sd))
+    if fv != "v1":
+        # 【2026-09-16】この道具は v1 の h5 (state_bin) しか読まない。v2 のモデルに v1 の入力を
+        # 流すと形が合わずに落ちるか、合ってしまえば意味の無い数字が出る
+        raise SystemExit(f"★ {path} は特徴量 {fv} のモデル。compare_checkpoints はまだ v1 の入力しか扱えない")
     cfg = infer_config(sd)
     model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cfg)
     # strict=True のまま読む。構成がずれていたら **黙って一部を捨てる**のではなく

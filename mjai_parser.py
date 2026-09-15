@@ -134,6 +134,40 @@ def waits_of_hand(
     return waits
 
 
+def waits_of_closed_hands(hands: list[list[str]], melds_list: list[list[list[str]]]) -> np.ndarray:
+    """v2 のラベル: **門前部分だけ** から待ちを求める。(人数, 34) の 0/1。
+
+    【なぜ waits_of_hand を直さずに別に作るか 2026-09-16】waits_of_hand は副露牌を門前に混ぜて
+    向聴数を計算するため、副露の牌で塔子を組んでしまう (例: チー 234m・門前 5m 単騎で 2m も待ちになる)。
+    2024 年 300 局の実測で副露手の呼び出しの 1.38% が食い違い、全て「余計な待ち」だった。
+    ただし v1 のデータ (data_v3/v4) と評価のオラクルはこの関数で作られているので、
+    CLAUDE.md 第六条に従い旧関数の挙動は変えず、新しい関数を足す。
+
+    向聴数は shanten_fast (ライブラリと 394 万手で逐値一致) でまとめて計算する。
+    自分が 4 枚すべてを持っている (手 + 副露) 牌は待ちにしない。
+    門前が 3n+1 枚でない手 (途中状態) は全 0。
+    """
+    from hand_efficiency import draw_efficiency
+
+    n = len(hands)
+    out = np.zeros((n, 34), dtype=np.float32)
+    if n == 0:
+        return out
+    closed = np.stack([tiles_to_counts(h) for h in hands]).astype(np.int64)
+    own = closed.copy()
+    for i, melds in enumerate(melds_list):
+        for m in melds:
+            own[i] += tiles_to_counts(m)
+    menzen = np.array([not m for m in melds_list], dtype=bool)
+    ok = (closed.sum(axis=1) % 3 == 1) & (own <= 4).all(axis=1)
+    if ok.any():
+        idx = np.nonzero(ok)[0]
+        r = draw_efficiency(closed[idx], np.zeros_like(closed[idx]), menzen[idx], own[idx])
+        tenpai = r["shanten"] == 0
+        out[idx[tenpai]] = r["accept"][tenpai]
+    return out
+
+
 # ==========================================================================
 # 鳴き可能性の判定 (負例生成に必須)
 # ==========================================================================
@@ -218,6 +252,9 @@ class _Player:
     is_riichi: bool = False
     riichi_turn: int = -1
     score: int = 25000
+    # v2 特徴量用 (特征v2规格.md)。v1 の抽出器は読まない
+    discard_called: list[bool] = field(default_factory=list)
+    meld_taken: list[str | None] = field(default_factory=list)
 
 
 class MjaiReplayParser:
@@ -233,7 +270,14 @@ class MjaiReplayParser:
         call_negative_rate: float = 1.0,
         rng: np.random.Generator | None = None,
         skill_index: dict | None = None,
+        label_version: int = 1,
     ):
+        # 【label_version 2026-09-16】2 で v2 のラベル修正を入れる (特征v2规格.md 第四節):
+        #   * 待ちを門前部分だけから求める (v1 の waits_of_hand は副露牌を混ぜて塔子を誤って組む)
+        #   * ロンの応答サンプルの手牌を 13 枚にする (環境と同じ。和了牌は対象牌として渡す)
+        #   * 鳴かれた牌が打者の最後の捨て牌と一致しなければ牌譜を拒む
+        # 既定の 1 では従来と 1 ビットも変わらない (v1 のデータの物差しを保つ)。
+        self.label_version = label_version
         # 【第二十九章 第 4 項のデータ側だけ 2026-08-31】
         # 第四十三章の実測 (上限 0.024 順位、確認に 4 倍の評価予算) により
         # **条件付けは投じない**。ただし h5 は第 3 項のためにどのみち作り直すので、
@@ -258,6 +302,11 @@ class MjaiReplayParser:
         self.kyotaku = event.get("kyotaku", 0)
         self.dora_indicators = [event["dora_marker"]] if event.get("dora_marker") else []
         self.discard_events: list[tuple[int, str, bool]] = []
+        # v2 の事件列。局の最初の表示牌が先頭 (特征v2规格.md 第三節)
+        self.events: list[tuple] = (
+            [("dora", None, event["dora_marker"], None)] if event.get("dora_marker") else [])
+        # 直前の加槓 (搶槓の和了牌を決めるため)。次の打牌で消える
+        self.last_kakan: tuple[int, str] | None = None
         self.tsumo_count = 0
         self.last_drawn: dict[int, str | None] = {i: None for i in range(4)}
         scores = event.get("scores", [25000] * 4)
@@ -289,6 +338,8 @@ class MjaiReplayParser:
                     meld_types=list(p.meld_types),
                     is_riichi=p.is_riichi,
                     riichi_turn=p.riichi_turn,
+                    discard_called=list(p.discard_called),
+                    meld_taken=list(p.meld_taken),
                 )
             )
         return MahjongGameState(
@@ -307,6 +358,7 @@ class MjaiReplayParser:
             last_action_tile=last_tile,
             last_action_actor=last_actor,
             drawn_tile=drawn_tile,
+            events=list(self.events),
         )
 
     # ---------------- オラクルラベル ----------------
@@ -329,10 +381,16 @@ class MjaiReplayParser:
         tenpai = np.zeros(3, dtype=np.float32)
         danger = np.zeros(102, dtype=np.float32)
         dealin = np.zeros(102, dtype=np.float32)
+        if self.label_version >= 2:
+            opps = [self.players[(actor + rel) % 4] for rel in range(1, 4)]
+            waits_v2 = waits_of_closed_hands([p.hand for p in opps], [p.melds for p in opps])
         for rel in range(1, 4):
             target = (actor + rel) % 4
             p = self.players[target]
-            w = waits_of_hand(self.shanten, p.hand, p.melds)
+            if self.label_version >= 2:
+                w = waits_v2[rel - 1]
+            else:
+                w = waits_of_hand(self.shanten, p.hand, p.melds)
             offset = (rel - 1) * 34
             waits[offset : offset + 34] = w
             if w.any():
@@ -369,7 +427,8 @@ class MjaiReplayParser:
         waits, tenpai, danger, dealin = self._oracle_labels(seat)
         self.kyoku_samples.append(
             Sample(
-                state_2d=feats["state_2d"],
+                # v2 の抽出器は量子化済みの (130, 34) uint8 も返す。保存にはそちらを使う (浮動小数の写しを持たない)
+                state_2d=feats.get("state_u8", feats["state_2d"]),
                 cond_vec=feats["cond_vec"],
                 seq_hist=feats["seq_hist"],
                 action=action,
@@ -447,9 +506,16 @@ class MjaiReplayParser:
             p.hand.remove(tile)
         else:
             raise ReplayFormatError(f"打牌 {tile!r} が手牌にありません (actor={actor})")
+        # 立直宣言の事件は、立直サンプルと打牌サンプルを出した **後** に積む。
+        # 先に積むと系列の最後のトークンが「立直する」という正解そのものになる。
+        if self.pending_riichi == actor:
+            self.events.append(("riichi", actor, None, None))
         p.discards.append(tile)
         p.is_tsumogiri.append(tsumogiri)
+        p.discard_called.append(False)
         self.discard_events.append((actor, tile, tsumogiri))
+        self.events.append(("discard", actor, tile, tsumogiri))
+        self.last_kakan = None
         self.last_drawn[actor] = None
         if self.pending_riichi == actor:
             p.is_riichi = True
@@ -565,12 +631,27 @@ class MjaiReplayParser:
             else:
                 p.melds.append([*consumed, taken])
                 p.meld_types.append("kakan")
+                p.meld_taken.append(None)
             if taken in p.hand:
                 p.hand.remove(taken)
         else:
             p.melds.append([*consumed, taken] if taken else list(consumed))
             p.meld_types.append(meld_type)
+            p.meld_taken.append(taken if kind in ("chi", "pon", "daiminkan") else None)
         self.last_drawn[actor] = None
+
+        # v2: 鳴かれた捨て牌の印と事件列 (特征v2规格.md)
+        if kind in ("chi", "pon", "daiminkan"):
+            src = event.get("target")
+            sp = self.players[src] if src is not None else None
+            if sp is not None and sp.discards and parse_tile(sp.discards[-1])[0] == parse_tile(taken)[0]:
+                sp.discard_called[-1] = True
+            elif self.label_version >= 2:
+                raise ReplayFormatError(
+                    f"{kind} の被鳴牌 {taken!r} が打者 {src} の最後の捨て牌と一致しません")
+        ev_tile = consumed[0] if kind == "ankan" else taken
+        self.events.append(("call", actor, ev_tile, meld_type))
+        self.last_kakan = (actor, taken) if kind == "kakan" else None
 
     # ---------------- メインループ ----------------
     def parse_file(self, file_path: str) -> list[Sample]:
@@ -608,6 +689,7 @@ class MjaiReplayParser:
 
             elif etype == "dora":
                 self.dora_indicators.append(event["dora_marker"])
+                self.events.append(("dora", None, event["dora_marker"], None))
 
             elif etype == "tsumo":
                 actor = event["actor"]
@@ -666,13 +748,19 @@ class MjaiReplayParser:
                         drawn_tile=self.last_drawn[actor],
                     )
                 else:
-                    winning_tile = event.get("pai") or (
-                        self.discard_events[-1][1] if self.discard_events else None
-                    )
+                    winning_tile = event.get("pai")
+                    if not winning_tile and self.label_version >= 2 and self.last_kakan is not None:
+                        # 【搶槓 2026-09-16】この牌譜の hora には pai が無く、下の既定は「最後の打牌」を
+                        # 和了牌にしてしまう (和了者自身の捨て牌になった例が 2000 局中 3 件)。
+                        # 直前が加槓なら和了牌はその加槓の牌
+                        winning_tile = self.last_kakan[1]
+                    if not winning_tile:
+                        winning_tile = self.discard_events[-1][1] if self.discard_events else None
                     mask[A.RON] = 1.0
                     mask[A.PASS_RESPONSE] = 1.0
                     hand_with_win = list(self.players[actor].hand)
-                    if winning_tile:
+                    # v2: 環境と同じく 13 枚のまま (和了牌は対象牌の通道で見える)
+                    if winning_tile and self.label_version < 2:
                         hand_with_win.append(winning_tile)
                     self._emit(
                         actor, A.RON, mask, DECISION_RESPONSE,
@@ -753,5 +841,6 @@ __all__ = [
     "available_pon_kan_actions",
     "load_events",
     "shanten_with_melds",
+    "waits_of_closed_hands",
     "waits_of_hand",
 ]

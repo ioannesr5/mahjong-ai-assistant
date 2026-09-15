@@ -54,6 +54,7 @@ from models import (
     directml_safe_weighted_bce,
 )
 from state_codec import unpack_state
+from feature_extractor_v2 import to_model_input
 
 # 成果物のパスは train_supervised_multitask(tag=...) の中で組み立てる。
 # 既定 (tag="") のときは従来どおり sl_train_state.pth / sl_history.csv になる。
@@ -205,6 +206,72 @@ class SuitPermutationAugmenter:
         return state_2d, action, legal_mask, waits, danger, seq_hist, dealin
 
 
+class SuitPermutationAugmenterV2:
+    """特徴量 v2 (schema 6) の花色置換。定義は 特征v2规格.md 第五節。
+
+    v2 の牌面テンソルは全通道が逐牌なので、行 (花色) の入れ替えだけでよい (v1 の赤ドラ通道の逆写像は不要)。
+    条件ベクトルでは 3 人の対手の「萬/筒/索の占比」だけが花色に依存する。
+    系列は 打牌 / 鳴き / ドラ表示 の 3 種類の事件が牌を持つ。立直宣言と填充符は動かない。
+
+    正しさは test_v2_pipeline.py で「牌譜の局面そのものの花色を入れ替えてから抽出したもの」と
+    全要素一致することで確かめる (手で書いた期待値ではなく、定義からの一致)。
+    """
+
+    COND_SUIT_FRAC = (28 + 5, 37 + 5, 46 + 5)  # 各対手の 萬/筒/索 占比の先頭 (COND_NAMES の opp*_frac_man)
+
+    def __init__(self, rng: np.random.Generator):
+        self.rng = rng
+
+    def __call__(self, state_2d, cond_vec, action, legal_mask, waits, danger, seq_hist, dealin=None, perm=None):
+        if perm is None:
+            perm = self.rng.permutation(3)
+        perm = np.asarray(perm)
+        if bool((perm == np.arange(3)).all()):
+            return state_2d, cond_vec, action, legal_mask, waits, danger, seq_hist, dealin
+        forward, inverse = suit_permutation_tables(perm)
+        forward_t = torch.from_numpy(forward)
+        inverse_t = torch.from_numpy(inverse)
+
+        new_state = state_2d.clone()
+        new_state[:, :3, :] = state_2d[:, torch.from_numpy(perm.copy()), :]
+
+        new_cond = cond_vec.clone()
+        for o in self.COND_SUIT_FRAC:
+            for s in range(3):
+                new_cond[o + s] = cond_vec[o + int(perm[s])]
+
+        action = int(action)
+        if action < 34:
+            action = int(inverse[action])
+        elif action < 37:
+            action = 34 + int(inverse[(action - 34) * 9 + 4]) // 9
+        new_mask = legal_mask.clone()
+        new_mask[:34] = legal_mask[forward_t]
+        red_src = torch.tensor([34 + int(forward[s * 9]) // 9 for s in range(3)])
+        new_mask[34:37] = legal_mask[red_src]
+
+        waits = waits.view(3, 34)[:, forward_t].reshape(-1)
+        danger = danger.view(3, 34)[:, forward_t].reshape(-1)
+        if dealin is not None:
+            dealin = dealin.view(3, 34)[:, forward_t].reshape(-1)
+
+        t = seq_hist
+        new_seq = t.clone()
+        disc = t < 272
+        call = (t >= 272) & (t < 952)
+        dora = (t >= 956) & (t < 990)
+        if disc.any():
+            td = t[disc]
+            new_seq[disc] = inverse_t[td // 8] * 8 + td % 8
+        if call.any():
+            x = t[call] - 272
+            rest = x % 136
+            new_seq[call] = 272 + (x // 136) * 136 + inverse_t[rest // 4] * 4 + rest % 4
+        if dora.any():
+            new_seq[dora] = 956 + inverse_t[t[dora] - 956]
+        return new_state, new_cond, action, new_mask, waits, danger, new_seq, dealin
+
+
 # ==========================================
 # 2. データセット
 # ==========================================
@@ -271,13 +338,22 @@ class MahjongSupervisedDataset(Dataset):
             # 学習側が重みを 0 にできるようにする (ゼロを目標に学習させない)。
             self.has_dealin = "target_dealin_pt" in f
             self.has_outcome = "target_kyoku_outcome" in f
-        supported = (4, 5)
+        supported = (4, 5, 6)
         got = int(self.attrs.get("schema_version", -1))
         if got not in supported:
             raise ValueError(
                 f"{h5_path} の schema_version={got} は "
                 f"想定 {supported} のいずれでもありません。data_builder.py で作り直してください。"
             )
+        # 【schema 6 = 特徴量 v2 2026-09-16】状態は state_u8 (130, 34)、条件 66、系列 128
+        self.v2 = got == 6
+        if self.v2:
+            import feature_extractor_v2 as FV2
+            scale = np.asarray(self.attrs.get("channel_scale"), dtype=np.float32)
+            if scale.shape != FV2.CHANNEL_SCALE.shape or not np.array_equal(scale, FV2.CHANNEL_SCALE):
+                raise ValueError(f"{h5_path} の channel_scale が現行の feature_extractor_v2 と違う。作り直すこと")
+        from models import FEATURE_ARCH
+        self.arch = dict(FEATURE_ARCH["v2" if self.v2 else "v1"])
 
     def __len__(self):
         return self.length
@@ -292,14 +368,18 @@ class MahjongSupervisedDataset(Dataset):
             )
             worker = torch.utils.data.get_worker_info()
             wid = worker.id if worker else 0
-            self.augmenter = SuitPermutationAugmenter(np.random.default_rng(self.seed + wid))
+            aug_cls = SuitPermutationAugmenterV2 if self.v2 else SuitPermutationAugmenter
+            self.augmenter = aug_cls(np.random.default_rng(self.seed + wid))
 
     def __getitem__(self, idx):
         self._ensure_open()
         f = self.file
-        state_2d = torch.from_numpy(
-            unpack_state(f["state_bin"][idx], f["state_ctx"][idx], f["state_dec"][idx])
-        )
+        if self.v2:
+            state_2d = torch.from_numpy(to_model_input(f["state_u8"][idx]))
+        else:
+            state_2d = torch.from_numpy(
+                unpack_state(f["state_bin"][idx], f["state_ctx"][idx], f["state_dec"][idx])
+            )
         cond_vec = torch.from_numpy(f["cond_vec"][idx].astype(np.float32))
         seq_hist = torch.from_numpy(f["seq_hist"][idx].astype(np.int64))
         action = int(f["target_action"][idx])
@@ -316,7 +396,11 @@ class MahjongSupervisedDataset(Dataset):
                   if self.has_dealin else torch.zeros(102))
         outcome = int(f["target_kyoku_outcome"][idx]) if self.has_outcome else 3
 
-        if self.is_train:
+        if self.is_train and self.v2:
+            state_2d, cond_vec, action, legal_mask, waits, danger, seq_hist, dealin = self.augmenter(
+                state_2d, cond_vec, action, legal_mask, waits, danger, seq_hist, dealin
+            )
+        elif self.is_train:
             state_2d, action, legal_mask, waits, danger, seq_hist, dealin = self.augmenter(
                 state_2d, action, legal_mask, waits, danger, seq_hist, dealin
             )
@@ -620,7 +704,9 @@ def train_supervised_multitask(
         pin_memory=True,
     )
 
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18,
+    # 入力の形 (通道・条件次元・系列の語彙と長さ) はデータセットの版から決める。v1 なら従来と同じ値
+    print(f"  入力の構成: {train_ds.arch}")
+    model = SmartMahjongMultiTaskNet(**train_ds.arch, num_blocks=18,
                                      dropout_p=dropout, value_classes=value_classes,
                                      spatial_heads=spatial_heads,
                                      dealin_head=bool(lambda_dealin),

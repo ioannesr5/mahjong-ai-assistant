@@ -85,6 +85,36 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "actor": ((), "int8"),
 }
 
+# 【特徴量 v2 = schema 6 2026-09-16】定義は 特征v2规格.md。状態は (130, 34) uint8 の 1 列
+# (読み出し時に channel_scale を掛ける)、条件ベクトル 66、事件列 128。ラベルと元情報の列は schema 5 と同じ。
+SCHEMA_VERSION_V2 = 6
+FEATURE_VERSION_V2 = "v2"
+FIELDS_V2: dict[str, tuple[tuple[int, ...], str]] = {
+    "state_u8": ((130, NUM_TILES), "uint8"),
+    "cond_vec": ((66,), "float32"),
+    "seq_hist": ((128,), "int16"),
+    **{k: v for k, v in FIELDS.items()
+       if k not in ("state_bin", "state_ctx", "state_dec", "cond_vec", "seq_hist")},
+}
+
+
+def fields_for(features: str) -> dict:
+    if features == "v1":
+        return FIELDS
+    if features == "v2":
+        return FIELDS_V2
+    raise ValueError(f"未知の特徴量の版: {features!r}")
+
+
+def version_meta(features: str) -> dict:
+    """h5 の属性に書く版の情報。v1 は従来と同じ 2 項目だけ (v1 の出力を変えないため)。"""
+    if features == "v1":
+        return {"schema_version": SCHEMA_VERSION, "feature_version": FEATURE_VERSION}
+    import feature_extractor_v2 as FV2
+    return {"schema_version": SCHEMA_VERSION_V2, "feature_version": FEATURE_VERSION_V2,
+            "channel_names": json.dumps(FV2.CHANNEL_NAMES), "cond_names": json.dumps(FV2.COND_NAMES),
+            "channel_scale": FV2.CHANNEL_SCALE}
+
 
 def git_hash() -> str:
     try:
@@ -102,15 +132,28 @@ def manifest_digest(paths: list[str]) -> str:
     return h.hexdigest()
 
 
-def samples_to_arrays(samples, game_id: int) -> dict[str, np.ndarray]:
-    """Sample のリストを HDF5 に書ける配列辞書へ変換する (worker プロセス側で実行)"""
-    packed = [pack_state(s.state_2d) for s in samples]
+def samples_to_arrays(samples, game_id: int, features: str = "v1") -> dict[str, np.ndarray]:
+    """Sample のリストを HDF5 に書ける配列辞書へ変換する (worker プロセス側で実行)
+
+    features="v2" のとき Sample.state_2d には (130, 34) uint8 が入っている (mjai_parser._emit)。
+    """
+    if features == "v2":
+        head = {
+            "state_u8": np.stack([s.state_2d for s in samples]).astype(np.uint8),
+            "cond_vec": np.stack([s.cond_vec for s in samples]).astype(np.float32),
+            "seq_hist": np.stack([s.seq_hist for s in samples]).astype(np.int16),
+        }
+    else:
+        packed = [pack_state(s.state_2d) for s in samples]
+        head = {
+            "state_bin": np.stack([p[0] for p in packed]),
+            "state_ctx": np.stack([p[1] for p in packed]),
+            "state_dec": np.stack([p[2] for p in packed]),
+            "cond_vec": np.stack([s.cond_vec for s in samples]).astype(np.float32),
+            "seq_hist": np.stack([s.seq_hist for s in samples]).astype(np.int16),
+        }
     return {
-        "state_bin": np.stack([p[0] for p in packed]),
-        "state_ctx": np.stack([p[1] for p in packed]),
-        "state_dec": np.stack([p[2] for p in packed]),
-        "cond_vec": np.stack([s.cond_vec for s in samples]).astype(np.float32),
-        "seq_hist": np.stack([s.seq_hist for s in samples]).astype(np.int16),
+        **head,
         "target_action": np.array([s.action for s in samples], dtype=np.int16),
         "legal_mask": np.stack([s.legal_mask for s in samples]).astype(np.uint8),
         "decision_type": np.array([s.decision_type for s in samples], dtype=np.int8),
@@ -135,8 +178,9 @@ class DatasetWriter:
 
     CHUNK = 256
 
-    def __init__(self, path: str, compression: str | None = "lzf"):
+    def __init__(self, path: str, compression: str | None = "lzf", fields: dict | None = None):
         self.path = path
+        self.fields = fields or FIELDS
         self.h5 = h5py.File(path, "w")
         kw = {"compression": compression} if compression else {}
         self.ds = {
@@ -148,7 +192,7 @@ class DatasetWriter:
                 chunks=(self.CHUNK, *shape),
                 **kw,
             )
-            for name, (shape, dtype) in FIELDS.items()
+            for name, (shape, dtype) in self.fields.items()
         }
         self.n = 0
         self.stats: Counter = Counter()
@@ -187,21 +231,33 @@ class DatasetWriter:
 
 # --- 並列解析 ---------------------------------------------------------------
 _WORKER_PARSER: MjaiReplayParser | None = None
+_WORKER_FEATURES = "v1"
 
 
-def _worker_init(call_negative_rate: float, seed: int, skill_path: str | None = None) -> None:
-    global _WORKER_PARSER
+def _worker_init(call_negative_rate: float, seed: int, skill_path: str | None = None,
+                 features: str = "v1") -> None:
+    global _WORKER_PARSER, _WORKER_FEATURES
     _use_utf8_stdout()
     skill = None
     if skill_path and os.path.exists(skill_path):
         import json as _json
         with open(skill_path, encoding='utf-8') as fh:
             skill = _json.load(fh).get('index')
+    if features == "v2":
+        # v2 は抽出器とラベル修正 (label_version=2) を必ず組にする (特征v2规格.md 第四節)
+        from feature_extractor_v2 import FeatureExtractorV2
+        extractor, label_version = FeatureExtractorV2(), 2
+    elif features == "v1":
+        extractor, label_version = MahjongFeatureExtractor256(), 1
+    else:
+        raise ValueError(f"未知の特徴量の版: {features!r}")
+    _WORKER_FEATURES = features
     _WORKER_PARSER = MjaiReplayParser(
-        MahjongFeatureExtractor256(),
+        extractor,
         call_negative_rate=call_negative_rate,
         rng=np.random.default_rng(seed + os.getpid()),
         skill_index=skill,
+        label_version=label_version,
     )
 
 
@@ -213,7 +269,7 @@ def _worker_parse(item):
         return None, type(exc).__name__
     if not samples:
         return None, "EmptyReplay"
-    return samples_to_arrays(samples, game_id), None
+    return samples_to_arrays(samples, game_id, _WORKER_FEATURES), None
 
 
 def _build_split(

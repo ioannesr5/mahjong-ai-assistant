@@ -204,9 +204,11 @@ def test_augmentation_keeps_state_and_labels_consistent(perm):
     danger = waits.clone()
 
     aug = SuitPermutationAugmenter(_FixedPermRng(perm))
-    new_state, new_action, new_legal, new_waits, new_danger, new_seq = aug(
+    # 2026-08-31 に放銃点数 (dealin) を足してから戻り値は 7 つ。この試験は 6 つのまま取り残されていた
+    new_state, new_action, new_legal, new_waits, new_danger, new_seq, new_dealin = aug(
         state, action, legal, waits, danger, seq
     )
+    assert new_dealin is None
 
     _, inverse = suit_permutation_tables(np.array(perm))
     new_suit_of_m = int(inverse[0]) // 9
