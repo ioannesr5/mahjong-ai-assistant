@@ -60,7 +60,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=20000, help="評価するサンプル数")
     ap.add_argument("--batch", type=int, default=256)
-    ap.add_argument("--data", default="data_v3/val_dataset.h5")
+    ap.add_argument("--data", default="data_v4/val_dataset.h5")
     cli = ap.parse_args()
 
     device = torch.device("cpu")

@@ -17,7 +17,7 @@
   * 行動スタイルの比較: 人間とモデルの鳴き率・立直率を同一局面で比べる
 
 usage:
-    python benchmark_agreement.py --data data_v3 --model sl_baseline_frozen.pth
+    python benchmark_agreement.py --data data_v4 --model sl_baseline_frozen.pth
 """
 
 from __future__ import annotations
@@ -232,7 +232,7 @@ def evaluate(data_dir: str, model_path: str, split: str = "test", limit: int | N
 if __name__ == "__main__":
     _use_utf8_stdout()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data_v3")
+    ap.add_argument("--data", default="data_v4")
     ap.add_argument("--model", default="sl_baseline_frozen.pth")
     ap.add_argument("--split", default="test", choices=["test", "val", "train"])
     ap.add_argument("--limit", type=int, default=None, help="評価するサンプル数の上限")

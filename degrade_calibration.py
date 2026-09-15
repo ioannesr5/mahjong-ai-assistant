@@ -22,7 +22,7 @@ from danger_head_audit import auc
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data_v3/val_dataset.h5")
+    ap.add_argument("--data", default="data_v4/val_dataset.h5")
     ap.add_argument("--n", type=int, default=40000)
     ap.add_argument("--seed", type=int, default=970000)
     cli = ap.parse_args()

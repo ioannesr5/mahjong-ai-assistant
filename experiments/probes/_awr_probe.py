@@ -64,7 +64,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=256)
-    ap.add_argument("--data", default="data_v3/val_dataset.h5")
+    ap.add_argument("--data", default="data_v4/val_dataset.h5")
     ap.add_argument("--beta", type=float, default=0.5)
     cli = ap.parse_args()
 

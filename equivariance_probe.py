@@ -84,7 +84,7 @@ def unpermute_tiles(x, inverse):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="sl_baseline_frozen.pth")
-    ap.add_argument("--data", default="data_v3/val_dataset.h5")
+    ap.add_argument("--data", default="data_v4/val_dataset.h5")
     ap.add_argument("--n", type=int, default=6000)
     ap.add_argument("--batch", type=int, default=256)
     cli = ap.parse_args()

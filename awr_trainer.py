@@ -313,7 +313,7 @@ def _within_group_effect(sig: np.ndarray, hit: np.ndarray, gid: np.ndarray,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data_v3")
+    ap.add_argument("--data", default="data_v4")
     ap.add_argument("--init", default=SL_INIT, help="初期重み (SL の凍結ベースライン)")
     ap.add_argument("--beta", type=float, default=1.2,
                     help="AWR の温度。sd~1.0 なら 1.2 で実効サンプル約 50%%")

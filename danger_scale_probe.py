@@ -15,7 +15,7 @@ from models import SmartMahjongMultiTaskNet
 
 def main() -> None:
     torch.set_num_threads(4)          # 評価が 10 プロセス走っているので控えめに
-    ds = MahjongSupervisedDataset("data_v3/val_dataset.h5")
+    ds = MahjongSupervisedDataset("data_v4/val_dataset.h5")
     dl = DataLoader(ds, batch_size=64, shuffle=False, num_workers=0)
     net = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18)
     net.load_state_dict(load_policy_state("sl_baseline_frozen.pth")[1]); net.eval()

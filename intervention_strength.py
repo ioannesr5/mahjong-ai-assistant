@@ -49,7 +49,7 @@ def corr54(d34: np.ndarray, width: int) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="sl_baseline_frozen.pth")
-    ap.add_argument("--data", default="data_v3/val_dataset.h5")
+    ap.add_argument("--data", default="data_v4/val_dataset.h5")
     ap.add_argument("--n", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=256)
     cli = ap.parse_args()

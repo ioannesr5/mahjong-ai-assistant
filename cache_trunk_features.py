@@ -97,7 +97,7 @@ def verify_transcription(model, batch, device) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="sl_baseline_frozen.pth")
-    ap.add_argument("--data", required=True, help="data_v3/train_dataset.h5 など")
+    ap.add_argument("--data", required=True, help="data_v4/train_dataset.h5 など")
     ap.add_argument("--out", required=True, help="保存先の接頭辞 (例 cache/tr)")
     ap.add_argument("--n", type=int, default=300_000)
     ap.add_argument("--batch", type=int, default=256)

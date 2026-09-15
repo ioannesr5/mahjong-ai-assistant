@@ -28,7 +28,7 @@ from awr_trainer import (
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data_v3")
+    ap.add_argument("--data", default="data_v4")
     ap.add_argument("--split", default="train_dataset.h5")
     ap.add_argument("--init", default=SL_INIT)
     ap.add_argument("--out", default="delta_train.npy")

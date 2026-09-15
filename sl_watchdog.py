@@ -69,7 +69,7 @@ def _interpreter() -> str:
 PY = _interpreter()
 
 TRAIN_ARGS = [
-    "supervised_trainer.py", "--data", "data_v3",
+    "supervised_trainer.py", "--data", "data_v4",
     # 【修正】num-workers を 8 -> 4 に下げた。
     # 2026-08-23、step 100,000 からの再開時に 6 連続でクラッシュした。
     # 真因はメモリ不足ではなく (空き 9GB、ページファイルは 36GB 中 147MB しか使用せず、
