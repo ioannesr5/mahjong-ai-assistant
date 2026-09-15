@@ -20,7 +20,7 @@
   7. 学習後に凍結ベースライン sl_baseline_frozen.pth を保存する。
 
 usage:
-    python supervised_trainer.py --data data_v3 --epochs 20
+    python supervised_trainer.py --data data_v4 --epochs 20
 """
 
 from __future__ import annotations
@@ -208,6 +208,33 @@ class SuitPermutationAugmenter:
 # ==========================================
 # 2. データセット
 # ==========================================
+def _assert_virtual_sources_present(f, h5_path: str) -> None:
+    """VDS (分片式データセット) なら、全分片が揃っていることを確かめる。
+
+    【なぜ要るか 2026-09-15】h5py の仮想データセットは、元の分片ファイルが欠けていても
+    **例外を出さずにその範囲を 0 で返す** (実測)。そのまま学習すると、
+    CLAUDE.md 第五条 (5.5 GB の 0 で頭を学習しかけた) と同じことが黙って起きる。
+    dataset_ready.py でも確かめるが、学習は長いので読み込み側でも止める。
+    VDS でない h5 (data_v3 / data_v4) には何もしない。
+    """
+    ds = f["target_action"]
+    if not ds.is_virtual:
+        return
+    base = os.path.dirname(os.path.abspath(h5_path))
+    for vs in ds.virtual_sources():
+        name = vs.file_name
+        path = name if os.path.isabs(name) else os.path.join(base, name)
+        if not os.path.exists(path):
+            raise SystemExit(f"★ {h5_path} の分片 {name} が無い。"
+                             "VDS はその範囲を黙って 0 で返すので読み込みを拒む")
+        need = vs.vspace.get_select_npoints()
+        with h5py.File(path, "r") as g:
+            have = g[vs.dset_name].shape[0]
+        if have < need:
+            raise SystemExit(f"★ {h5_path} の分片 {name} は {have} 行しか無い (必要 {need})。"
+                             "読み込みを拒む")
+
+
 class MahjongSupervisedDataset(Dataset):
     """data_builder v3 形式 (state_bin / state_ctx / state_dec) を読む"""
 
@@ -221,6 +248,7 @@ class MahjongSupervisedDataset(Dataset):
         self.file = None
         self.augmenter = None
         with h5py.File(h5_path, "r") as f:
+            _assert_virtual_sources_present(f, h5_path)
             self.length = f["target_action"].shape[0]
             # 【limit の意味 2026-08-31】先頭 limit 行だけを使う。第十七段
             # (同じサンプル予算で「反復回数」だけを変える実験) のために足した。
@@ -493,7 +521,7 @@ def masked_cross_entropy(logits, legal_mask, target, label_smoothing=0.0, sample
 
 
 def train_supervised_multitask(
-    data_dir="data_v3",
+    data_dir="data_v4",
     epochs=20,
     batch_size=256,
     accumulation_steps=4,
@@ -1156,7 +1184,7 @@ def train_supervised_multitask(
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data_v3")
+    ap.add_argument("--data", default="data_v4")
     ap.add_argument("--epochs", type=int, default=None,
                     help="エポック数。未指定なら --max-samples から自動計算する")
     ap.add_argument("--max-samples", type=int, default=250_000_000,
@@ -1220,7 +1248,7 @@ if __name__ == "__main__":
     if not os.path.exists(os.path.join(args.data, "train_dataset.h5")):
         raise SystemExit(
             f"データセットが見つかりません: {args.data}\n"
-            "先に `python data_builder.py --out data_v3` を実行してください。"
+            "先に `python data_builder.py --out data_v4` を実行してください。"
         )
     # エポック数が未指定なら、総サンプル予算から逆算する。
     # 【重要】牌譜 18 万局のデータセットは 1 億サンプルあるので、

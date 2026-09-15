@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# 第二十九段 —— data_v5 (2019-2024) を構築する。**使用者が「開始」と言うまで走らせない。**
+#
+# 使い方:
+#   bash stage29_build_v5.sh          計画と前提の確認だけ表示して終わる (何も書かない)
+#   bash stage29_build_v5.sh start    構築を始める / 一時停止から再開する
+#
+# 一時停止:
+#   作業ディレクトリに build_stop.flag を作る (touch build_stop.flag)。または Ctrl+C。
+#   今の分片 (約 9 分ぶん) を捨てて止まり、終了コード 3 を返す。
+#   **同じ `bash stage29_build_v5.sh start` で続きから再開する。**
+#
+# 【なぜ data_builder_sharded.py か】§60。要点:
+#   ・2024 年の切分を data_v4 と同じに保つ (保たないと data_v4 の val が v5 の train に入る)
+#   ・分片ごとに原子的に完成させるので、停止・再起動で失うのは高々 1 分片
+#   ・停止の終了コードは 3。0 は全部できて検査も通ったときだけ
+#
+# 【耗時と容量】data_v4 (184,425 局) の実測 1 時間 26 分から、v5 (1,098,586 局) は約 8.5 時間、約 270 GB。
+
+set -u
+export PYTHONIOENCODING=utf-8
+cd "C:/Users/57680/mahjong-ai-assistant"
+PY=.venv/Scripts/python.exe
+OUT=data_v5
+NEED_GB=320
+
+echo "=== 第二十九段 data_v5 の構築 $(date '+%F %T') ==="
+
+# ---- 前提の確認 (書き込みなし) ----------------------------------------------
+fail=0
+for f in data_builder_sharded.py dataset_ready.py data_v4/train_dataset.h5 data_v4/val_dataset.h5 data_v4/test_dataset.h5; do
+  if [ ! -e "$f" ]; then echo "★ $f が無い"; fail=1; fi
+done
+for y in 2019 2020 2021 2022 2023 2024; do
+  if [ ! -d "data/logs/${y}_mjai" ]; then echo "★ data/logs/${y}_mjai が無い"; fail=1; fi
+done
+FREE_GB=$($PY -c "import shutil; print(int(shutil.disk_usage('.').free/1e9))")
+echo "    空き容量 ${FREE_GB} GB (必要の目安 ${NEED_GB} GB)"
+if [ "$FREE_GB" -lt "$NEED_GB" ]; then echo "★ 空き容量が足りない"; fail=1; fi
+if [ -e build_stop.flag ]; then echo "★ build_stop.flag が残っている。消してから始めること"; fail=1; fi
+if [ -e "$OUT/build_manifest.json" ]; then
+  echo "    $OUT は完成済み (build_manifest.json がある)"
+fi
+[ "$fail" -eq 0 ] || { echo "前提が揃わない。中止"; exit 1; }
+echo "    前提 確認"
+
+if [ "${1:-}" != "start" ]; then
+  echo ""
+  echo "計画だけ表示した。構築は始めていない。"
+  echo "始めるには: bash stage29_build_v5.sh start"
+  exit 0
+fi
+
+# ---- 構築 (一時停止から再開する場合も同じ) ------------------------------------
+$PY -u data_builder_sharded.py --logs data/logs --out "$OUT" \
+    --preserve-dir data/logs/2024_mjai --preserve-seed 20260818 --preserve-from data_v4 \
+    --seed 20260818 --shard-games 20000 --stop-file build_stop.flag
+rc=$?
+
+if [ "$rc" -eq 3 ]; then
+  echo ""
+  echo "=== 一時停止 $(date '+%F %T') ==="
+  echo "    再開: bash stage29_build_v5.sh start"
+  exit 3
+fi
+if [ "$rc" -ne 0 ]; then
+  echo "★ 構築が終了コード $rc で落ちた。完成の印は書かない"
+  exit "$rc"
+fi
+
+# ---- 完成の検査。通ったら最後に印を書く ---------------------------------------
+if ! $PY dataset_ready.py "$OUT"; then
+  echo "★ 構築器は 0 を返したが dataset_ready が未完と判じた。印は書かない"
+  exit 1
+fi
+date '+%F %T' > s29_done.txt
+echo "=== 第二十九段 完了 $(date '+%F %T') ==="
