@@ -1,0 +1,5 @@
+40 半荘 29,583 手  {'states': 29583, 'call_order_checked': 65315, 'tenpai_checked': 13157, 'toujun_flag': 292, 'ron': 283, 'riichi_stage2': 340, 'sutehai_flag': 1026, 'engine_allowed_sutehai_furiten_ron': 5, 'riichi_flag': 57}
+逆向き (集合に待ちがあるのにエンジンは振聴でない): {'riichi': 2093, 'sutehai': 1124, 'toujun': 56}
+違反 0 件
+1 手あたり (打ち手の計算込み): 全席 v1 1.389 ms / 全席 v2 2.374 ms
+exit=0

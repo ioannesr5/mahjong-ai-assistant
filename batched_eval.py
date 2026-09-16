@@ -74,12 +74,13 @@ class Slot:
     """
 
     def __init__(self, slot_id: int, n_games: int, seed_base: int | None,
-                 idx_offset: int = 0):
+                 idx_offset: int = 0, seat_features=("v1", "v1", "v1", "v1")):
         self.slot_id = slot_id
         self.n_games = n_games
         self.seed_base = seed_base
         self.idx_offset = int(idx_offset)
-        self.env = MultiAgentMahjongEnvWrapper()
+        # 席 0 は A の重み、席 1-3 は B の重みの特徴量の版で局面を作る
+        self.env = MultiAgentMahjongEnvWrapper(seat_features=tuple(seat_features))
         self.done_games = 0
         self.rows = []           # (seed, rank, net)
         self.win = 0
@@ -172,15 +173,14 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
 
     sa = load_policy_state(ckpt_a)[1]
     sb = load_policy_state(ckpt_b)[1]
-    # 【2026-09-16】環境が作るのは v1 の特徴量だけ。v2 のモデルを載せると入力の形が合わない
+    # 【特徴量 v2 2026-09-17】入力の形まで重みから読み、席ごとの特徴量の版を環境に渡す
+    # (v1 の重みなら構成は従来と同じ: 256 通道 / 18 塊 / infer_net_config の頭)
     from models import feature_version_of, infer_arch_config
-    for _path, _sd in ((ckpt_a, sa), (ckpt_b, sb)):
-        _fv = feature_version_of(infer_arch_config(_sd))
-        if _fv != "v1":
-            raise SystemExit(f"★ {_path} は特徴量 {_fv} のモデル。環境側の v2 抽出はまだ繋いでいない")
+    arch_a, arch_b = infer_arch_config(sa), infer_arch_config(sb)
+    fa, fb = feature_version_of(arch_a), feature_version_of(arch_b)
     ca, cb = infer_net_config(sa), infer_net_config(sb)
-    ma = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **ca).to(device)
-    mb = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cb).to(device)
+    ma = SmartMahjongMultiTaskNet(**arch_a).to(device)
+    mb = SmartMahjongMultiTaskNet(**arch_b).to(device)
     ma.load_state_dict(sa)      # strict のまま。読めたことが構成推定の証拠
     mb.load_state_dict(sb)
     ma.eval()
@@ -194,6 +194,7 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     print(f"[Batched] {ckpt_a} vs {ckpt_b}")
     print(f"  席 0 の構成: {ca}")
     print(f"  席 1-3 の構成: {cb}")
+    print(f"  特徴量: 席 0 = {fa} / 席 1-3 = {fb}")
     print(f"  slot {slot_offset}..{slot_offset + n_slots - 1} x {per_slot} 半荘 "
           f"= {total_hanchan} / 装置 {device}")
     print(f"  idx {idx_offset}..{idx_offset + per_slot - 1}")
@@ -206,7 +207,8 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     if riichi_bias or call_bias:
         print(f"  立直 bias {riichi_bias} / 鳴き bias {call_bias}")
 
-    slots = [Slot(slot_offset + i, per_slot, seed_base, idx_offset)
+    slots = [Slot(slot_offset + i, per_slot, seed_base, idx_offset,
+                  seat_features=(fa, fb, fb, fb))
              for i in range(n_slots)]
     done_total = 0
     ticks = 0

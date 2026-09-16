@@ -28,6 +28,9 @@ import numpy as np
 import pymahjong  # type: ignore
 from mahjong.shanten import Shanten
 
+from env_state_v2 import EngineEventLog, build_state_v2
+from feature_extractor_v2 import FeatureExtractorV2
+
 import actions as A
 from feature_extractor import (
     DECISION_DISCARD,
@@ -164,9 +167,19 @@ SEED_SUPPORTED = _install_pymahjong_seed_fix()
 class MultiAgentMahjongEnvWrapper:
     """半荘累計制ラッパー。公開情報を自前で追跡し、SL と同一の抽出器で特徴を作る。"""
 
-    def __init__(self, extractor: MahjongFeatureExtractor256 | None = None):
+    def __init__(self, extractor: MahjongFeatureExtractor256 | None = None,
+                 seat_features: tuple[str, ...] = ("v1", "v1", "v1", "v1")):
         self.env = pymahjong.MahjongEnv()
         self.extractor = extractor or MahjongFeatureExtractor256()
+        # 【特徴量 v2 2026-09-17】席ごとにどちらの特徴量を作るか。v2 の席が 1 つでもあれば
+        # エンジンの記録から事件列を作る (env_state_v2.py)。全席 v1 なら従来と 1 ビットも変わらず、速さも同じ
+        if len(seat_features) != 4 or any(v not in ("v1", "v2") for v in seat_features):
+            raise ValueError(f"seat_features が不正: {seat_features}")
+        self.seat_features = tuple(seat_features)
+        self.use_v2 = "v2" in self.seat_features
+        self.v2_log = EngineEventLog()
+        self._extractor_v2 = FeatureExtractorV2() if self.use_v2 else None
+        self._drawn_before_discard: dict[int, str | None] = {i: None for i in range(4)}
         self.shanten_calc = Shanten()
         self._seed_base = None
         self.reset_hanchan()
@@ -253,6 +266,9 @@ class MultiAgentMahjongEnvWrapper:
         self.p0_min_shanten = None
         self._pending_shanten_reduction = 0
         self._drawn_tile: dict[int, str | None] = {i: None for i in range(4)}
+        self._drawn_before_discard = {i: None for i in range(4)}
+        self._pending_kan = None
+        self.v2_log.reset()
 
         self._sync_public_state()
 
@@ -281,6 +297,8 @@ class MultiAgentMahjongEnvWrapper:
         seat.hand_counts = counts
         self._reconcile_melds(obs, self.current_player)
         self._reconcile_discards()
+        if self.use_v2:
+            self.v2_log.sync(self.env.t)
 
     def _tracked_discard_counts(self, seat_id: int) -> np.ndarray:
         counts = np.zeros(34, dtype=int)
@@ -410,6 +428,8 @@ class MultiAgentMahjongEnvWrapper:
         self.discard_events.append((seat_id, tile_str, tsumogiri))
         self.last_discard = (seat_id, tile_str)
         self.last_discarder = seat_id
+        # 立直の第 2 段階の v2 局面は「宣言牌を打つ前」なので、消す前のツモ牌を控える
+        self._drawn_before_discard[seat_id] = drawn
         self._drawn_tile[seat_id] = None
         if self.pending_riichi_seat == seat_id:
             seat.riichi_turn = len(seat.discards) - 1
@@ -529,6 +549,8 @@ class MultiAgentMahjongEnvWrapper:
                 "seq_hist": np.full(72, 272, dtype=np.int64),
             }
         self._update_shanten_metric()
+        if self.seat_features[self.current_player] == "v2":
+            return self._extractor_v2.extract(build_state_v2(self))
         return self.extractor.extract(self._game_state())
 
     def _update_shanten_metric(self):
@@ -572,6 +594,14 @@ class MultiAgentMahjongEnvWrapper:
                     f" 合法手={sorted(self.env.get_valid_actions())}"
                 )
             return self._get_state_dict(), self._get_mask(), -1.0, False, p, info
+
+        # 【搶槓 2026-09-17】加槓・暗槓の直後の応答 (搶槓) では、エンジンの副露はまだ槓に変わっていない。
+        # v2 の局面を牌譜 (槓の事件と 4 枚の副露が先に入る) に合わせるため、直前の槓を控える
+        # 複数の家が同じ槓に応答する (1 人目が見送る) ので、応答の手では消さない
+        if action_id in (A.KAKAN, A.ANKAN):
+            self._pending_kan = (p, action_id)
+        elif action_id not in (A.PASS_RESPONSE, A.RON):
+            self._pending_kan = None
 
         # --- 追跡の更新 ---
         if action_id in A.DISCARD_ACTIONS:

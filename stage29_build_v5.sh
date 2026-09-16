@@ -24,7 +24,7 @@ export PYTHONIOENCODING=utf-8
 cd "C:/Users/57680/mahjong-ai-assistant"
 PY=.venv/Scripts/python.exe
 OUT=data_v5
-NEED_GB=320
+NEED_GB=320   # v1 の目安。v2 は下で 480 に上げる (data_v2p の実測 0.40 MB/局 x 110 万局 = 約 440 GB)
 
 echo "=== 第二十九段 data_v5 の構築 $(date '+%F %T') ==="
 
@@ -57,6 +57,9 @@ case "$FEATURES" in
   v1|v2) echo "    特徴量の版: $FEATURES" ;;
   *) echo "★ 特徴量の版 (v1 / v2) が書かれていない: '$FEATURES'。中止"; exit 1 ;;
 esac
+if [ "$FEATURES" = "v2" ] && [ ! -e "$OUT/build_config.json" ] && [ "$FREE_GB" -lt 480 ]; then
+  echo "★ v2 の v5 は約 440 GB。空き ${FREE_GB} GB では足りない。中止"; exit 1
+fi
 
 # ---- 構築 (一時停止から再開する場合も同じ) ------------------------------------
 $PY -u data_builder_sharded.py --logs data/logs --out "$OUT" \
