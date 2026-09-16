@@ -624,6 +624,7 @@ def train_supervised_multitask(
     label_smoothing=0.02,
     final_value_weight=0.5,
     seed=20260818,
+    init_seed=None,
     tag="",
     max_steps=None,
     no_warmup=False,
@@ -706,6 +707,12 @@ def train_supervised_multitask(
 
     # 入力の形 (通道・条件次元・系列の語彙と長さ) はデータセットの版から決める。v1 なら従来と同じ値
     print(f"  入力の構成: {train_ds.arch}")
+    if init_seed is not None:
+        # 【--init-seed 2026-09-17】重みの初期値だけを変える (取り出す順・増広の置換は seed のまま)。
+        # 第二十九段で「同じ局面列・違う初期値」の腕を作り、初期値の揺れの物差しにする。
+        # 既定の None では何もしない (従来と 1 ビットも変わらない)
+        print(f"  重みの初期値の種: {init_seed}")
+        torch.manual_seed(int(init_seed))
     model = SmartMahjongMultiTaskNet(**train_ds.arch, num_blocks=18,
                                      dropout_p=dropout, value_classes=value_classes,
                                      spatial_heads=spatial_heads,
@@ -1329,6 +1336,8 @@ if __name__ == "__main__":
         "--final-value-weight", type=float, default=0.5,
         help="価値目標に占める終局順位点の重み (0=局収支のみ, 1=順位点のみ)",
     )
+    ap.add_argument("--init-seed", type=int, default=None,
+                    help="重みの初期値だけを変える種 (取り出す順は変えない)。既定は従来どおり")
     args = ap.parse_args()
 
     if not os.path.exists(os.path.join(args.data, "train_dataset.h5")):
@@ -1388,4 +1397,5 @@ if __name__ == "__main__":
         lambda_waits=args.lambda_waits,
         lambda_dealin=args.lambda_dealin,
         lambda_outcome=args.lambda_outcome,
+        init_seed=args.init_seed,
     )

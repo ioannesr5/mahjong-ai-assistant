@@ -63,13 +63,11 @@ def load_model(path: str, device: torch.device) -> tuple[SmartMahjongMultiTaskNe
     payload = torch.load(path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload.get("model", payload))
     from models import feature_version_of, infer_arch_config
-    fv = feature_version_of(infer_arch_config(sd))
-    if fv != "v1":
-        # 【2026-09-16】この道具は v1 の h5 (state_bin) しか読まない。v2 のモデルに v1 の入力を
-        # 流すと形が合わずに落ちるか、合ってしまえば意味の無い数字が出る
-        raise SystemExit(f"★ {path} は特徴量 {fv} のモデル。compare_checkpoints はまだ v1 の入力しか扱えない")
-    cfg = infer_config(sd)
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cfg)
+    arch = infer_arch_config(sd)
+    fv = feature_version_of(arch)
+    cfg = {**infer_config(sd), "features": fv}
+    # 入力の形まで重みから決める。v1 の重みなら従来と同じ構成になる
+    model = SmartMahjongMultiTaskNet(**arch)
     # strict=True のまま読む。構成がずれていたら **黙って一部を捨てる**のではなく
     # ここで落ちてほしい (CLAUDE.md 第三条: 検証は間違いが出る所まで届かせる)。
     # 読めたこと自体が、上で読み取った構成が正しいことの証拠になる。
@@ -85,6 +83,9 @@ def main() -> None:
     ap.add_argument("--label-a", default="A")
     ap.add_argument("--label-b", default="B")
     ap.add_argument("--data", default="data_v4/val_dataset.h5")
+    ap.add_argument("--data-b", default=None,
+                    help="B だけ別の h5 で読む (特徴量の版が違う腕の比較、第二十九段)。"
+                         "行ごとに対局・局・手番・席・正解手・決定種別が A の h5 と同一であることを確かめる")
     ap.add_argument("--n", type=int, default=1_000_000)
     ap.add_argument("--batch", type=int, default=512)
     # 構成は重みから読み取るので旗にしない。旗にすると取り違えたときに
@@ -108,10 +109,25 @@ def main() -> None:
     mb, cfg_b = load_model(cli.ckpt_b, device)
 
     ds = MahjongSupervisedDataset(cli.data, is_train=False)
+    ds_b = MahjongSupervisedDataset(cli.data_b, is_train=False) if cli.data_b else ds
+    for label, cfg, d in (("A", cfg_a, ds), ("B", cfg_b, ds_b)):
+        want = "v2" if d.v2 else "v1"
+        if cfg["features"] != want:
+            raise SystemExit(f"★ {label} のモデルは特徴量 {cfg['features']} だが、読む h5 は {want}")
+    if len(ds_b) != len(ds):
+        raise SystemExit(f"★ A の h5 は {len(ds):,} 行、B は {len(ds_b):,} 行。行が対応しない")
     n = min(cli.n, len(ds))
     # 等間隔に取る。val は対局単位でシャッフル済みなので偏らない。
     idxs = np.linspace(0, len(ds) - 1, n).astype(np.int64)
-    print(f"デバイス {device} / {n:,} 件 / {cli.data}")
+    if ds_b is not ds:
+        import h5py
+        keys = ("game_id", "kyoku_id", "step_id", "actor", "target_action", "decision_type")
+        with h5py.File(cli.data, "r") as fa, h5py.File(cli.data_b, "r") as fb:
+            for k in keys:
+                if not np.array_equal(fa[k][idxs], fb[k][idxs]):
+                    raise SystemExit(f"★ 列 {k} が A と B の h5 で食い違う。同じ局面を比べていない")
+        print(f"  A と B の h5 は比べる {n:,} 行で {', '.join(keys)} が一致")
+    print(f"デバイス {device} / {n:,} 件 / A {cli.data}" + (f" / B {cli.data_b}" if cli.data_b else ""))
     print(f"  A = {cli.label_a}  ({cli.ckpt_a})")
     print(f"      構成 {cfg_a}")
     print(f"  B = {cli.label_b}  ({cli.ckpt_b})")
@@ -129,13 +145,20 @@ def main() -> None:
         st = torch.stack([x["state_2d"] for x in chunk]).to(device)
         cv = torch.stack([x["cond_vec"] for x in chunk]).to(device)
         sq = torch.stack([x["seq_hist"] for x in chunk]).to(device)
+        if ds_b is ds:
+            st_b, cv_b, sq_b = st, cv, sq
+        else:
+            chunk_b = [ds_b[int(i)] for i in idxs[s:s + cli.batch]]
+            st_b = torch.stack([x["state_2d"] for x in chunk_b]).to(device)
+            cv_b = torch.stack([x["cond_vec"] for x in chunk_b]).to(device)
+            sq_b = torch.stack([x["seq_hist"] for x in chunk_b]).to(device)
         lg = torch.stack([x["legal_mask"] for x in chunk])
         tgt = torch.stack([x["target_action"] for x in chunk]).numpy()
         dec = torch.stack([x["decision_type"] for x in chunk]).numpy()
 
         with torch.no_grad():
             pa = ma(st, cv, sq)[0].cpu()
-            pb = mb(st, cv, sq)[0].cpu()
+            pb = mb(st_b, cv_b, sq_b)[0].cpu()
         aa = (pa + (1 - lg) * -1e9).argmax(-1).numpy()
         ab = (pb + (1 - lg) * -1e9).argmax(-1).numpy()
 

@@ -3,7 +3,9 @@
 #
 # 使い方:
 #   bash stage29_build_v5.sh          計画と前提の確認だけ表示して終わる (何も書かない)
-#   bash stage29_build_v5.sh start    構築を始める / 一時停止から再開する
+#   bash stage29_build_v5.sh start v2 構築を始める / 一時停止から再開する
+#                                    (特徴量の版 v1 / v2 を必ず書く。2026-09-17 から。書き忘れで旧特徴の
+#                                     270 GB を黙って作らないため。既定値は置かない)
 #
 # 一時停止:
 #   作業ディレクトリに build_stop.flag を作る (touch build_stop.flag)。または Ctrl+C。
@@ -47,20 +49,25 @@ echo "    前提 確認"
 if [ "${1:-}" != "start" ]; then
   echo ""
   echo "計画だけ表示した。構築は始めていない。"
-  echo "始めるには: bash stage29_build_v5.sh start"
+  echo "始めるには: bash stage29_build_v5.sh start v2   (特徴量の版 v1 / v2 を必ず書く)"
   exit 0
 fi
+FEATURES="${2:-}"
+case "$FEATURES" in
+  v1|v2) echo "    特徴量の版: $FEATURES" ;;
+  *) echo "★ 特徴量の版 (v1 / v2) が書かれていない: '$FEATURES'。中止"; exit 1 ;;
+esac
 
 # ---- 構築 (一時停止から再開する場合も同じ) ------------------------------------
 $PY -u data_builder_sharded.py --logs data/logs --out "$OUT" \
     --preserve-dir data/logs/2024_mjai --preserve-seed 20260818 --preserve-from data_v4 \
-    --seed 20260818 --shard-games 20000 --stop-file build_stop.flag
+    --seed 20260818 --shard-games 20000 --stop-file build_stop.flag --features "$FEATURES"
 rc=$?
 
 if [ "$rc" -eq 3 ]; then
   echo ""
   echo "=== 一時停止 $(date '+%F %T') ==="
-  echo "    再開: bash stage29_build_v5.sh start"
+  echo "    再開: bash stage29_build_v5.sh start $FEATURES"
   exit 3
 fi
 if [ "$rc" -ne 0 ]; then

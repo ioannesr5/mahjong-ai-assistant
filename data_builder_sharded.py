@@ -159,6 +159,9 @@ def plan_splits(cli) -> tuple[dict[str, list[str]], dict]:
                              f"期待 {str(want.get(sp))[:16]}。中止")
 
     others = [p for p in all_files if _key(p) not in pres_keys]
+    order_from = getattr(cli, "order_from", None)
+    if order_from:
+        return _plan_from_existing_order(kept, others, order_from, info, cli)
     new = legacy_split(others, cli.seed)
     rng = np.random.default_rng([cli.seed, 1])
     plan = {}
@@ -182,6 +185,60 @@ def plan_splits(cli) -> tuple[dict[str, list[str]], dict]:
         "kept_games": {sp: len(kept[sp]) for sp in SPLITS},
         "new_games": {sp: len(new[sp]) for sp in SPLITS},
     }
+    return plan, info
+
+
+def existing_game_order(h5_path: str) -> np.ndarray:
+    """既存データセットの行に現れる game_id を、現れた順に (対局ごとに 1 回) 返す。
+
+    DatasetWriter は対局単位でまとめて追記するので、同じ game_id の行は連続している。
+    連続していなければ前提が崩れているので止める。
+    """
+    order = []
+    last = None
+    with h5py.File(h5_path, "r") as f:
+        ds = f["game_id"]
+        n = ds.shape[0]
+        step = 1 << 22
+        for o in range(0, n, step):
+            g = ds[o:o + step].astype(np.int64)
+            head = np.ones(len(g), dtype=bool)
+            head[1:] = g[1:] != g[:-1]
+            if last is not None and g[0] == last:
+                head[0] = False
+            order.append(g[head])
+            last = int(g[-1])
+    order = np.concatenate(order)
+    if len(np.unique(order)) != len(order):
+        raise SystemExit(f"★ {h5_path} の game_id が連続していない (同じ対局が離れて現れる)")
+    return order
+
+
+def _plan_from_existing_order(kept, others, src, info, cli):
+    """【--order-from 2026-09-17】既存データセット (data_v4) と **行の並びも game_id も同じ** 計画を作る。
+
+    特徴量 v2 の試走で、v1 の腕 (data_v4 で学習済み) と同じ種の学習器が **同じ局面を同じ順に** 読むようにするため。
+    game_id は data_builder.py と同じく「legacy_split の並びでの番号」。data_v4 に現れない対局
+    (v1 で解析に失敗したもの) は末尾に回す。
+    """
+    if others:
+        raise SystemExit(f"★ --order-from は --logs が --preserve-dir と同じ牌譜のときだけ使える "
+                         f"(ほかに {len(others)} 局ある)")
+    plan, ids = {}, {}
+    for sp in SPLITS:
+        order = existing_game_order(os.path.join(src, f"{sp}_dataset.h5"))
+        n = len(kept[sp])
+        if len(order) and (order.min() < 0 or order.max() >= n):
+            raise SystemExit(f"★ {src} の {sp} の game_id が範囲 0..{n - 1} を外れる")
+        missing = np.setdiff1d(np.arange(n), order)
+        full = np.concatenate([order, missing]).astype(np.int64)
+        plan[sp] = [kept[sp][int(g)] for g in full]
+        ids[sp] = full.tolist()
+        print(f"  [順序] {sp}: {src} の並び {len(order):,} 局 + 現れない {len(missing)} 局を末尾へ", flush=True)
+    info["preserve"] = {"dir": _key(cli.preserve_dir), "seed": cli.preserve_seed,
+                        "kept_games": {sp: len(kept[sp]) for sp in SPLITS}}
+    info["order_from"] = _key(src)
+    info["game_ids"] = ids
     return plan, info
 
 
@@ -266,7 +323,7 @@ def shard_status(path: str, split: str, k: int, files: list[str], first_game: in
 
 
 def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_every,
-                meta, stopper, features: str = "v1"):
+                meta, stopper, features: str = "v1", game_ids=None):
     """1 分片を作る。止める合図が来たら途中の分片を捨てて None を返す。"""
     final = os.path.join(out_dir, shard_name(split, k))
     tmp = final + ".tmp"
@@ -275,7 +332,9 @@ def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_
     writer = DB.DatasetWriter(tmp, compression=compression, fields=DB.fields_for(features))
     failures: Counter = Counter()
     next_verify = 0
-    items = [(first_game + i, p) for i, p in enumerate(files)]
+    # game_ids があれば (--order-from) その番号を書く。無ければ計画内の位置 (従来どおり)
+    items = [(game_ids[first_game + i] if game_ids is not None else first_game + i, p)
+             for i, p in enumerate(files)]
     last = len(items) - 1
     for i, (arrays, err) in enumerate(pool.imap(DB._worker_parse, items, chunksize=4)):
         if err:
@@ -388,6 +447,7 @@ def run(cli) -> int:
 
     try:
         plan, info = plan_splits(cli)
+        game_ids = info.pop("game_ids", None)
     except SystemExit as exc:
         print(exc)
         return EXIT_ERROR
@@ -397,7 +457,7 @@ def run(cli) -> int:
         "logs": _key(cli.logs), "preserve": info.get("preserve"),
         "no_preserve_split": cli.no_preserve_split, "seed": cli.seed, "shard_games": S,
         "compression": cli.compression, "call_negative_rate": cli.call_negative_rate,
-        "skill_index": cli.skill_index,
+        "skill_index": cli.skill_index, "order_from": info.get("order_from"),
         "schema_version": DB.version_meta(cli.features)["schema_version"],
         "feature_version": DB.version_meta(cli.features)["feature_version"], "code_sha256": code_digest(),
         "plan_order_sha256": {sp: ordered_digest(plan[sp]) for sp in SPLITS},
@@ -470,7 +530,8 @@ def run(cli) -> int:
                         return _paused(cli, why, done, total)
                     t0 = time.time()
                     res = build_shard(pool, sp, k, fl, first, cli.out, compression,
-                                      cli.verify_every, meta, stopper, cli.features)
+                                      cli.verify_every, meta, stopper, cli.features,
+                                      game_ids[sp] if game_ids else None)
                     if res is None:
                         return _paused(cli, stopper(), done, total)
                     done += 1
@@ -518,6 +579,9 @@ def main() -> int:
     ap.add_argument("--stop-file", default="build_stop.flag",
                     help="このファイルを作ると今の分片を捨てて止まる (終了コード 3)")
     ap.add_argument("--debug-stop-after-games", type=int, default=0, help="試験専用")
+    ap.add_argument("--order-from", default=None,
+                    help="既存データセットと行の並び・game_id を同じにする (特徴量の版の比較用)。"
+                         "--logs が --preserve-dir と同じ牌譜のときだけ")
     ap.add_argument("--features", default="v1", choices=["v1", "v2"],
                     help="特徴量の版。v2 は 特征v2规格.md (schema 6、ラベル修正込み)")
     cli = ap.parse_args()
