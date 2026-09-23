@@ -88,6 +88,8 @@ def main() -> None:
                          "行ごとに対局・局・手番・席・正解手・決定種別が A の h5 と同一であることを確かめる")
     ap.add_argument("--n", type=int, default=1_000_000)
     ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--workers", type=int, default=6,
+                    help="h5 を読む過程の数。行の並びは変えないので結果は同じ (0 で従来の逐次読み)")
     # 構成は重みから読み取るので旗にしない。旗にすると取り違えたときに
     # **黙って初期値のまま**の重みができて、意味の無い比較結果が出る。
     # 【なぜ既定が on か】stage17_repetition.sh が既にこのスクリプトを
@@ -122,9 +124,12 @@ def main() -> None:
     if ds_b is not ds:
         import h5py
         keys = ("game_id", "kyoku_id", "step_id", "actor", "target_action", "decision_type")
+        # 【2026-09-24】散点の索引 (fa[k][idxs]) は 100 万点で 20 分以上かかる。
+        # 列は小さい (int8〜int32 x 590 万行) ので丸ごと読んでから numpy で引く
         with h5py.File(cli.data, "r") as fa, h5py.File(cli.data_b, "r") as fb:
             for k in keys:
-                if not np.array_equal(fa[k][idxs], fb[k][idxs]):
+                ca, cb_ = fa[k][:], fb[k][:]
+                if not np.array_equal(ca[idxs], cb_[idxs]):
                     raise SystemExit(f"★ 列 {k} が A と B の h5 で食い違う。同じ局面を比べていない")
         print(f"  A と B の h5 は比べる {n:,} 行で {', '.join(keys)} が一致")
     print(f"デバイス {device} / {n:,} 件 / A {cli.data}" + (f" / B {cli.data_b}" if cli.data_b else ""))
@@ -140,21 +145,25 @@ def main() -> None:
     only_b = np.zeros(3, dtype=np.int64)   # B だけ正解
     only_a = np.zeros(3, dtype=np.int64)   # A だけ正解
 
-    for s in range(0, n, cli.batch):
-        chunk = [ds[int(i)] for i in idxs[s:s + cli.batch]]
-        st = torch.stack([x["state_2d"] for x in chunk]).to(device)
-        cv = torch.stack([x["cond_vec"] for x in chunk]).to(device)
-        sq = torch.stack([x["seq_hist"] for x in chunk]).to(device)
-        if ds_b is ds:
-            st_b, cv_b, sq_b = st, cv, sq
-        else:
-            chunk_b = [ds_b[int(i)] for i in idxs[s:s + cli.batch]]
-            st_b = torch.stack([x["state_2d"] for x in chunk_b]).to(device)
-            cv_b = torch.stack([x["cond_vec"] for x in chunk_b]).to(device)
-            sq_b = torch.stack([x["seq_hist"] for x in chunk_b]).to(device)
-        lg = torch.stack([x["legal_mask"] for x in chunk])
-        tgt = torch.stack([x["target_action"] for x in chunk]).numpy()
-        dec = torch.stack([x["decision_type"] for x in chunk]).numpy()
+    # 【2026-09-24】h5 の 1 行読みは約 11 ms で、100 万行だと 3 時間かかる (第三十段で実測)。
+    # DataLoader で読みだけ並列にする。**行の並びは idxs のまま** なので結果は逐次読みと同じ
+    # (--workers 0 で従来の経路)。第三十段の比較を 3 回するので効く。
+    loaders = []
+    for d in (ds, ds_b) if ds_b is not ds else (ds,):
+        loaders.append(torch.utils.data.DataLoader(
+            torch.utils.data.Subset(d, idxs.tolist()), batch_size=cli.batch, shuffle=False,
+            num_workers=cli.workers, pin_memory=False))
+    it_b = iter(loaders[1]) if len(loaders) > 1 else None
+    s = 0
+    for ba in loaders[0]:
+        bb = next(it_b) if it_b is not None else ba
+        st, cv, sq = (ba["state_2d"].to(device), ba["cond_vec"].to(device), ba["seq_hist"].to(device))
+        st_b, cv_b, sq_b = (bb["state_2d"].to(device), bb["cond_vec"].to(device), bb["seq_hist"].to(device))
+        lg = ba["legal_mask"]
+        tgt = ba["target_action"].numpy()
+        dec = ba["decision_type"].numpy()
+        if it_b is not None and not np.array_equal(tgt, bb["target_action"].numpy()):
+            raise SystemExit("★ A と B の batch で正解手が食い違う。並びがずれている")
 
         with torch.no_grad():
             pa = ma(st, cv, sq)[0].cpu()
@@ -173,6 +182,7 @@ def main() -> None:
 
         if s % (cli.batch * 100) == 0:
             print(f"  {s:,}/{n:,}", flush=True)
+        s += len(tgt)
 
     print()
     print("=" * 78)
