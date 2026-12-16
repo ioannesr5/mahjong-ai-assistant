@@ -35,26 +35,24 @@ def build(sched_steps: int, val_interval: int):
     return cycles, warmup_cycles, lrs
 
 
-EPOCH_STEPS = 413_055          # data_v4 の 1 エポック (105,742,269 / 256)
-BUDGET = 15_625                # 400 万サンプル / 256
-VAL_INTERVAL = 1_500
+def test_sched_budget():
+    EPOCH_STEPS = 413_055          # data_v4 の 1 エポック (105,742,269 / 256)
+    BUDGET = 15_625                # 400 万サンプル / 256
+    VAL_INTERVAL = 1_500
 
-print("=== 直す前 (エポック全体で決めていた) ===")
-cyc, wu, lrs = build(EPOCH_STEPS, VAL_INTERVAL)
-wu_steps = wu * VAL_INTERVAL
-print(f"  cycles={cyc}  warmup={wu} サイクル = {wu_steps:,} ステップ")
-print(f"  予算 {BUDGET:,} ステップは warmup 内か: {BUDGET < wu_steps}")
-print(f"  予算到達時の LR ≒ {LR * (0.01 + 0.99 * BUDGET / wu_steps):.2e}  (目標 {LR:.2e})")
-assert BUDGET < wu_steps, "直す前が壊れていない -> このテストは何も検出できない"
+    print("=== 直す前 (エポック全体で決めていた) ===")
+    cyc, wu, lrs = build(EPOCH_STEPS, VAL_INTERVAL)
+    wu_steps = wu * VAL_INTERVAL
+    assert BUDGET < wu_steps, "直す前が壊れていない -> このテストは何も検出できない"
 
-print("\n=== 直した後 (max_steps を見る) ===")
-cyc2, wu2, lrs2 = build(BUDGET, VAL_INTERVAL)
-wu_steps2 = wu2 * VAL_INTERVAL
-print(f"  cycles={cyc2}  warmup={wu2} サイクル = {wu_steps2:,} ステップ")
-print(f"  最大 LR = {max(lrs2):.3e} / 最後の LR = {lrs2[-1]:.3e}")
-assert wu_steps2 < BUDGET, f"warmup {wu_steps2} がまだ予算 {BUDGET} を超えている"
-assert max(lrs2) >= LR * 0.99, f"LR が --lr に届いていない: {max(lrs2):.3e}"
-assert lrs2[-1] < LR * 0.2, f"cosine 減衰が効いていない: 最後 {lrs2[-1]:.3e}"
+    print("\n=== 直した後 (max_steps を見る) ===")
+    cyc2, wu2, lrs2 = build(BUDGET, VAL_INTERVAL)
+    wu_steps2 = wu2 * VAL_INTERVAL
+    assert wu_steps2 < BUDGET, f"warmup {wu_steps2} がまだ予算 {BUDGET} を超えている"
+    assert max(lrs2) >= LR * 0.99, f"LR が --lr に届いていない: {max(lrs2):.3e}"
+    assert lrs2[-1] < LR * 0.2, f"cosine 減衰が効いていない: 最後 {lrs2[-1]:.3e}"
 
-print("\n  LR の推移:", " ".join(f"{v:.2e}" for v in lrs2))
-print("\n合格: --max-steps の予算内で warmup も cosine も完結する")
+
+if __name__ == "__main__":
+    test_sched_budget()
+    print("\n合格: --max-steps の予算内で warmup も cosine も完結する")

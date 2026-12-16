@@ -62,12 +62,12 @@ def infer_config(sd: dict) -> dict:
 def load_model(path: str, device: torch.device) -> tuple[SmartMahjongMultiTaskNet, dict]:
     payload = torch.load(path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload.get("model", payload))
-    from models import feature_version_of, infer_arch_config
+    from models import build_model_from_config, feature_version_of, infer_arch_config
     arch = infer_arch_config(sd)
     fv = feature_version_of(arch)
-    cfg = {**infer_config(sd), "features": fv}
+    cfg = {**infer_config(sd), "features": fv, "arch_kind": arch.get("arch_kind", "legacy")}
     # 入力の形まで重みから決める。v1 の重みなら従来と同じ構成になる
-    model = SmartMahjongMultiTaskNet(**arch)
+    model = build_model_from_config(arch)
     # strict=True のまま読む。構成がずれていたら **黙って一部を捨てる**のではなく
     # ここで落ちてほしい (CLAUDE.md 第三条: 検証は間違いが出る所まで届かせる)。
     # 読めたこと自体が、上で読み取った構成が正しいことの証拠になる。

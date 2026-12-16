@@ -26,10 +26,7 @@ import argparse
 import numpy as np
 import torch
 
-from models import SmartMahjongMultiTaskNet
-# 構成推定は 1 箇所に持つ。compare_checkpoints.py にも同じ考えの
-# infer_config() があるが、定義を増やすと片方だけ直す事故が起きる。
-from rl_ppo_trainer import infer_net_config
+from models import build_model_from_config, infer_arch_config
 from supervised_trainer import MahjongSupervisedDataset
 
 
@@ -43,14 +40,9 @@ def main() -> None:
 
     payload = torch.load(cli.ckpt, map_location="cpu", weights_only=False)
     state = payload.get("model_state_dict", payload.get("model", payload))
-    # 【構成は重みから読む 2026-09-10】既定の旗で組むと、第十八段の v4
-    # (value_classes=4 + aux_dealin + aux_outcome) が strict で落ちて
-    # 測れない。旗を人が並べる形にはしない —— 取り違えたまま
-    # strict=False で読むと **黙って一部が初期値のまま** になり、
-    # 意味の無い precision が出る。読めたこと自体が構成推定の証拠になる。
-    cfg = infer_net_config(state)
+    cfg = infer_arch_config(state)
     print(f"  構成 {cfg}")
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18, **cfg)
+    model = build_model_from_config(cfg)
     model.load_state_dict(state)      # strict のまま
     model.eval()
     try:

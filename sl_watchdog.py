@@ -353,6 +353,10 @@ def main() -> int:
                 log(f"学習プロセスが終了コード 0 で終わりました (step={step:,})。"
                     " 正常完了とみなして見張りを終了します")
                 return 0
+            if _last_proc is not None and _last_proc.poll() == 3:
+                log(f"学習プロセスが終了コード 3 で一時停止しました (step={step:,})。"
+                    " 意図的な停止なので再起動せずに見張りを終了します")
+                return 3
             if restarts >= args.max_restarts:
                 log(f"再起動上限 {args.max_restarts} に達しました。停止します。"
                     f" 直近のエラー: {tail_error()}")

@@ -24,21 +24,26 @@ export PYTHONIOENCODING=utf-8
 cd "C:/Users/57680/mahjong-ai-assistant"
 PY=.venv/Scripts/python.exe
 OUT=data_v5
-NEED_GB=320   # v1 の目安。v2 は下で 480 に上げる (data_v2p の実測 0.40 MB/局 x 110 万局 = 約 440 GB)
+NEED_GB=210   # schema 7 ビットパックによる v2 構築の目安 (実測 0.182 MB/局 x 110 万局 = 約 200 GB。再開時は 20 GB)
 
 echo "=== 第二十九段 data_v5 の構築 $(date '+%F %T') ==="
 
 # ---- 前提の確認 (書き込みなし) ----------------------------------------------
 fail=0
-for f in data_builder_sharded.py dataset_ready.py data_v4/train_dataset.h5 data_v4/val_dataset.h5 data_v4/test_dataset.h5; do
+for f in data_builder_sharded.py dataset_ready.py player_skill_index.json data_v4/train_dataset.h5 data_v4/val_dataset.h5 data_v4/test_dataset.h5; do
   if [ ! -e "$f" ]; then echo "★ $f が無い"; fail=1; fi
 done
 for y in 2019 2020 2021 2022 2023 2024; do
   if [ ! -d "data/logs/${y}_mjai" ]; then echo "★ data/logs/${y}_mjai が無い"; fail=1; fi
 done
 FREE_GB=$($PY -c "import shutil; print(int(shutil.disk_usage('.').free/1e9))")
-echo "    空き容量 ${FREE_GB} GB (必要の目安 ${NEED_GB} GB)"
-if [ "$FREE_GB" -lt "$NEED_GB" ]; then echo "★ 空き容量が足りない"; fail=1; fi
+if [ -e "$OUT/build_config.json" ]; then
+  NEED_CHECK=20
+else
+  NEED_CHECK="$NEED_GB"
+fi
+echo "    空き容量 ${FREE_GB} GB (必要の目安 ${NEED_CHECK} GB)"
+if [ "$FREE_GB" -lt "$NEED_CHECK" ]; then echo "★ 空き容量が足りない"; fail=1; fi
 if [ -e build_stop.flag ]; then echo "★ build_stop.flag が残っている。消してから始めること"; fail=1; fi
 if [ -e "$OUT/build_manifest.json" ]; then
   echo "    $OUT は完成済み (build_manifest.json がある)"
@@ -57,14 +62,15 @@ case "$FEATURES" in
   v1|v2) echo "    特徴量の版: $FEATURES" ;;
   *) echo "★ 特徴量の版 (v1 / v2) が書かれていない: '$FEATURES'。中止"; exit 1 ;;
 esac
-if [ "$FEATURES" = "v2" ] && [ ! -e "$OUT/build_config.json" ] && [ "$FREE_GB" -lt 480 ]; then
-  echo "★ v2 の v5 は約 440 GB。空き ${FREE_GB} GB では足りない。中止"; exit 1
+if [ "$FEATURES" = "v2" ] && [ ! -e "$OUT/build_config.json" ] && [ "$FREE_GB" -lt 210 ]; then
+  echo "★ schema 7 v2 の v5 は約 200 GB (最低 210 GB 空きが必要)。空き ${FREE_GB} GB では足りない。中止"; exit 1
 fi
 
 # ---- 構築 (一時停止から再開する場合も同じ) ------------------------------------
 $PY -u data_builder_sharded.py --logs data/logs --out "$OUT" \
     --preserve-dir data/logs/2024_mjai --preserve-seed 20260818 --preserve-from data_v4 \
-    --seed 20260818 --shard-games 20000 --stop-file build_stop.flag --features "$FEATURES"
+    --seed 20260818 --shard-games 20000 --skill-index player_skill_index.json \
+    --stop-file build_stop.flag --features "$FEATURES"
 rc=$?
 
 if [ "$rc" -eq 3 ]; then

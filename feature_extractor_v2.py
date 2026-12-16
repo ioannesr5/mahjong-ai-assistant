@@ -81,6 +81,57 @@ CHANNEL_NAMES = _channel_names()
 CHANNEL_SCALE = np.ones(NUM_CHANNELS, dtype=np.float32)
 CHANNEL_SCALE[CH_EFF_UKEIRE] = UKEIRE_SCALE
 
+# Schema 7 無損失ビットパック定義: 130 チャネルのうち非二値は 6 チャネルだけ
+V2_COUNT_CHANNELS = (
+    CH_DORA_IND_KAN,
+    CH_MELD + 7,
+    CH_MELD + MELD_W + 7,
+    CH_MELD + 2 * MELD_W + 7,
+    CH_MELD + 3 * MELD_W + 7,
+    CH_EFF_UKEIRE,
+)
+assert V2_COUNT_CHANNELS == (14, 22, 31, 40, 49, 125)
+V2_BIN_CHANNELS = tuple(c for c in range(NUM_CHANNELS) if c not in V2_COUNT_CHANNELS)
+_V2_BIN_IDX = np.asarray(V2_BIN_CHANNELS, dtype=np.int64)
+_V2_CNT_IDX = np.asarray(V2_COUNT_CHANNELS, dtype=np.int64)
+assert bool((CHANNEL_SCALE[_V2_BIN_IDX] == 1.0).all())
+_V2_BIN_N = len(V2_BIN_CHANNELS)  # 124
+_V2_PACK_BYTES = (_V2_BIN_N + 7) // 8  # 16
+
+
+def pack_state_v2(state_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(130, 34) または (N, 130, 34) uint8 -> (bin (..., 16, 34) uint8, cnt (..., 6, 34) uint8)。"""
+    arr = np.asarray(state_u8, dtype=np.uint8)
+    bin_part = arr[..., _V2_BIN_IDX, :]
+    if (bin_part > 1).any():
+        bad = [int(V2_BIN_CHANNELS[i]) for i in np.nonzero((bin_part > 1).any(axis=tuple(range(bin_part.ndim - 2)) + (-1,)))[0]]
+        raise ValueError(f"二値チャネルに 2 以上の値がある: {bad}")
+    packed = np.packbits(bin_part, axis=-2)
+    cnt_part = arr[..., _V2_CNT_IDX, :].copy()
+    return packed, cnt_part
+
+
+def unpack_state_v2(bin_u8: np.ndarray, cnt_u8: np.ndarray) -> np.ndarray:
+    """(bin (..., 16, 34), cnt (..., 6, 34)) uint8 -> (..., 130, 34) uint8。"""
+    b = np.asarray(bin_u8, dtype=np.uint8)
+    c = np.asarray(cnt_u8, dtype=np.uint8)
+    lead = b.shape[:-2]
+    out = np.zeros((*lead, NUM_CHANNELS, NUM_TILES), dtype=np.uint8)
+    out[..., _V2_BIN_IDX, :] = np.unpackbits(b, axis=-2)[..., :_V2_BIN_N, :]
+    out[..., _V2_CNT_IDX, :] = c
+    return out
+
+
+def unpack_to_model_input_v2(bin_u8: np.ndarray, cnt_u8: np.ndarray) -> np.ndarray:
+    """Schema 7 の (bin, cnt) からモデル入力 (..., 130, 4, 9) float32 へ直接復元する。"""
+    b = np.asarray(bin_u8, dtype=np.uint8)
+    c = np.asarray(cnt_u8, dtype=np.uint8)
+    lead = b.shape[:-2]
+    out = np.zeros((*lead, NUM_CHANNELS, 36), dtype=np.float32)
+    out[..., _V2_BIN_IDX, :34] = np.unpackbits(b, axis=-2)[..., :_V2_BIN_N, :]
+    out[..., _V2_CNT_IDX, :34] = c.astype(np.float32) * CHANNEL_SCALE[_V2_CNT_IDX, None]
+    return out.reshape(*lead, NUM_CHANNELS, 4, 9)
+
 
 def _cond_names() -> list[str]:
     names = [f"round_wind_{w}" for w in "ESWN"] + [f"self_wind_{w}" for w in "ESWN"]
@@ -251,7 +302,7 @@ class FeatureExtractorV2:
     seq_len = SEQ_LEN
     feature_version = FEATURE_VERSION
 
-    def extract(self, gs: MahjongGameState) -> dict:
+    def _extract_pre_eff(self, gs: MahjongGameState) -> dict:
         me = gs.self_seat
         T = np.zeros((NUM_CHANNELS, NUM_TILES), dtype=np.int32)
         players = gs.players
@@ -406,22 +457,21 @@ class FeatureExtractorV2:
         shon[27:] = table[27:] == 0
         T[CH_SHONPAI] = shon
 
-        # ---------------- H. 自家の手牌効率 ----------------
+        # ---------------- H. 自家の手牌効率 (前処理) ----------------
         me_p = players[me]
         own_all = H + meld_counts[me]
         n_closed = int(H.sum())
         self_S = S_all[me]
         eff = {"shanten_regular": 1.0, "shanten_chiitoi": 1.0, "shanten_kokushi": 1.0,
                "max_ukeire": 0.0, "tenpai": 0.0, "furiten": 0.0, "wait_count": 0.0}
+        extra: list[np.ndarray] = []
+        owner: list[tuple[int, int]] = []
         if n_closed % 3 != 0 and n_closed > 0:
-            menzen = np.array([True])
-            # 一般形だけの向聴数 (条件ベクトル用) と鳴いた後の手 (3n+1 のとき) は、効率の計算と同じ
-            # 1 回の shanten_batch に相乗りさせる。呼び出しを分けると numpy の固定費が 1 回 100 us を超え、
-            # 抽出時間の 4 割を占めていた (2026-09-16 実測)
             extra = [H]
-            owner = []
             if n_closed % 3 == 1 and n_closed >= 4:
                 for t in range(34):
+                    if own_all[t] >= 4:
+                        continue
                     if H[t] >= 2:
                         row = H.copy()
                         row[t] -= 2
@@ -436,49 +486,12 @@ class FeatureExtractorV2:
                                 row[t + c] -= 1
                                 extra.append(row)
                                 owner.append((CH_EFF_CHI, t))
-            extra_rows = np.stack(extra)
             if n_closed >= 13:
                 hl = H.tolist()
                 eff["shanten_chiitoi"] = _chiitoi_py(hl) / 6.0
                 eff["shanten_kokushi"] = _kokushi_py(hl) / 13.0
-            if n_closed % 3 == 2:
-                r = discard_efficiency(H[None], unseen[None], menzen, extra_regular_rows=extra_rows)
-                after = r["after"][0]
-                held = after != NOT_HELD
-                best = int(after[held].min())
-                keep = held & (after == best)
-                T[CH_EFF_KEEP] = keep
-                T[CH_EFF_UKEIRE] = np.minimum(r["ukeire"][0], 255)
-                acc = r["accept"][0]  # (34, 34)
-                accept_union = acc[keep].any(axis=0)
-                accept_union &= own_all < 4
-                T[CH_EFF_ACCEPT] = accept_union
-                tenpai_discards = held & (after == 0)
-                if tenpai_discards.any():
-                    waits = acc[tenpai_discards].any(axis=0) & (own_all < 4)
-                    T[CH_EFF_WAIT] = waits
-                    eff["tenpai"] = 1.0
-                eff["max_ukeire"] = float(r["ukeire"][0][keep].max()) / 40.0
-            else:
-                r = draw_efficiency(H[None], unseen[None], menzen, own_all[None], extra_regular_rows=extra_rows)
-                base = int(r["shanten"][0])
-                acc = r["accept"][0]
-                T[CH_EFF_ACCEPT] = acc
-                eff["max_ukeire"] = float(r["count"][0]) / 40.0
-                if base == 0:
-                    T[CH_EFF_WAIT] = acc
-                    eff["tenpai"] = 1.0
-                    eff["furiten"] = float((acc & self_S).any())
-                    eff["wait_count"] = float(r["count"][0]) / 12.0
-                # 鳴いた後の向聴数 (門前部分から 2 枚抜いた 3n+2 枚の手) が現在より小さいか
-                for (ch, t), s in zip(owner, r["extra"][1:]):
-                    if int(s) < base:
-                        T[ch, t] = 1
-            eff["shanten_regular"] = int(r["extra"][0]) / 8.0
 
-        state_u8 = np.clip(T, 0, 255).astype(np.uint8)
-
-        # ---------------- 条件ベクトル ----------------
+        # ---------------- 条件ベクトル (効率欄以外) ----------------
         cv = np.zeros(COND_DIM, dtype=np.float32)
         cv[0 + gs.round_wind] = 1.0
         cv[4 + gs.self_wind] = 1.0
@@ -523,8 +536,58 @@ class FeatureExtractorV2:
             cv[o + 8] = nd / 24.0
         cv[55] = 1.0 if me_p.is_riichi else 0.0
         cv[56] = 1.0 if all(t == "ankan" for t in me_p.meld_types) else 0.0
-        cv[57] = (float((H * dora_val).sum()) + red_in_hand) / 4.0
+        cv[57] = (float((H * dora_val).sum()) + red_in_hand + meld_dora[me]) / 4.0
         cv[58] = len(me_p.melds) / 4.0
+
+        seq = encode_events(gs.events, me, SEQ_LEN)
+        return {
+            "T": T, "cv": cv, "seq": seq, "H": H, "unseen": unseen, "own_all": own_all,
+            "self_S": self_S, "eff": eff, "extra": extra, "owner": owner, "n_closed": n_closed,
+        }
+
+    @staticmethod
+    def _apply_discard_eff(pre: dict, after: np.ndarray, ukeire: np.ndarray,
+                           acc: np.ndarray, sh_reg: int) -> None:
+        T, eff, own_all, self_S = pre["T"], pre["eff"], pre["own_all"], pre["self_S"]
+        held = after != NOT_HELD
+        best = int(after[held].min())
+        keep = held & (after == best)
+        T[CH_EFF_KEEP] = keep
+        T[CH_EFF_UKEIRE] = np.minimum(ukeire, 255)
+        accept_union = acc[keep].any(axis=0) & (own_all < 4)
+        T[CH_EFF_ACCEPT] = accept_union
+        tenpai_discards = held & (after == 0)
+        if tenpai_discards.any():
+            waits_per_d = acc[tenpai_discards] & (own_all < 4)[None, :]
+            T[CH_EFF_WAIT] = waits_per_d.any(axis=0)
+            eff["tenpai"] = 1.0
+            if all(bool((w_d & self_S).any()) for w_d in waits_per_d):
+                eff["furiten"] = 1.0
+        eff["max_ukeire"] = float(ukeire[keep].max()) / 40.0
+        eff["shanten_regular"] = int(sh_reg) / 8.0
+
+    @staticmethod
+    def _apply_draw_eff(pre: dict, base: int, acc: np.ndarray, count: int,
+                        extra_sh: np.ndarray) -> None:
+        T, eff, self_S = pre["T"], pre["eff"], pre["self_S"]
+        base = int(base)
+        T[CH_EFF_ACCEPT] = acc
+        eff["max_ukeire"] = float(count) / 40.0
+        if base == 0:
+            T[CH_EFF_WAIT] = acc
+            eff["tenpai"] = 1.0
+            eff["furiten"] = float((acc & self_S).any())
+            eff["wait_count"] = float(count) / 12.0
+        # 鳴いた後は必ず 1 枚切るため向聴は 0 未満にならない (base==0 での和了牌誤検知を防ぐ)
+        if base > 0:
+            for (ch, t), s in zip(pre["owner"], extra_sh):
+                if int(s) < base:
+                    T[ch, t] = 1
+        eff["shanten_regular"] = base / 8.0
+
+    @staticmethod
+    def _finalize_cv(pre: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cv, eff = pre["cv"], pre["eff"]
         cv[59] = eff["shanten_regular"]
         cv[60] = eff["shanten_chiitoi"]
         cv[61] = eff["shanten_kokushi"]
@@ -532,9 +595,79 @@ class FeatureExtractorV2:
         cv[63] = eff["tenpai"]
         cv[64] = eff["furiten"]
         cv[65] = eff["wait_count"]
+        state_u8 = np.clip(pre["T"], 0, 255).astype(np.uint8)
+        return state_u8, cv, pre["seq"]
 
-        seq = encode_events(gs.events, me, SEQ_LEN)
-        return {"state_u8": state_u8, "state_2d": to_model_input(state_u8), "cond_vec": cv, "seq_hist": seq}
+    def extract(self, gs: MahjongGameState, return_model_input: bool = True) -> dict:
+        pre = self._extract_pre_eff(gs)
+        n_closed = pre["n_closed"]
+        if n_closed % 3 != 0 and n_closed > 0:
+            menzen = np.array([True])
+            extra_rows = np.stack(pre["extra"])
+            if n_closed % 3 == 2:
+                r = discard_efficiency(pre["H"][None], pre["unseen"][None], menzen, extra_regular_rows=extra_rows)
+                self._apply_discard_eff(pre, r["after"][0], r["ukeire"][0], r["accept"][0], int(r["extra"][0]))
+            else:
+                r = draw_efficiency(pre["H"][None], pre["unseen"][None], menzen, pre["own_all"][None],
+                                    extra_regular_rows=extra_rows)
+                self._apply_draw_eff(pre, int(r["shanten"][0]), r["accept"][0], int(r["count"][0]), r["extra"][1:])
+        state_u8, cv, seq = self._finalize_cv(pre)
+        out = {"state_u8": state_u8, "cond_vec": cv, "seq_hist": seq}
+        if return_model_input:
+            out["state_2d"] = to_model_input(state_u8)
+        return out
+
+
+_BATCH_EXT = FeatureExtractorV2()
+
+
+def extract_batch_v2(states: list[MahjongGameState]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """B 個の MahjongGameState から手牌効率の向聴計算を 1 回のバッチにまとめて抽出する。"""
+    n = len(states)
+    if n == 0:
+        return (
+            np.zeros((0, NUM_CHANNELS, 4, 9), dtype=np.float32),
+            np.zeros((0, COND_DIM), dtype=np.float32),
+            np.zeros((0, SEQ_LEN), dtype=np.int64),
+        )
+    pres = [_BATCH_EXT._extract_pre_eff(gs) for gs in states]
+    disc_idx = [i for i, p in enumerate(pres) if p["n_closed"] > 0 and p["n_closed"] % 3 == 2]
+    draw_idx = [i for i, p in enumerate(pres) if p["n_closed"] > 0 and p["n_closed"] % 3 == 1]
+
+    if disc_idx:
+        Hs = np.stack([pres[i]["H"] for i in disc_idx])
+        Us = np.stack([pres[i]["unseen"] for i in disc_idx])
+        mz = np.ones(len(disc_idx), dtype=bool)
+        ex = np.stack([pres[i]["extra"][0] for i in disc_idx])
+        r = discard_efficiency(Hs, Us, mz, extra_regular_rows=ex)
+        for k, i in enumerate(disc_idx):
+            _BATCH_EXT._apply_discard_eff(pres[i], r["after"][k], r["ukeire"][k], r["accept"][k], int(r["extra"][k]))
+
+    if draw_idx:
+        Hs = np.stack([pres[i]["H"] for i in draw_idx])
+        Us = np.stack([pres[i]["unseen"] for i in draw_idx])
+        OAs = np.stack([pres[i]["own_all"] for i in draw_idx])
+        mz = np.ones(len(draw_idx), dtype=bool)
+        ex_list, slices = [], []
+        off = 0
+        for i in draw_idx:
+            rows = pres[i]["extra"]
+            ex_list.extend(rows)
+            slices.append((off, off + len(rows)))
+            off += len(rows)
+        ex = np.stack(ex_list)
+        r = draw_efficiency(Hs, Us, mz, OAs, extra_regular_rows=ex)
+        for k, i in enumerate(draw_idx):
+            s0, s1 = slices[k]
+            _BATCH_EXT._apply_draw_eff(pres[i], int(r["shanten"][k]), r["accept"][k],
+                                       int(r["count"][k]), r["extra"][s0 + 1 : s1])
+
+    u8s = np.empty((n, NUM_CHANNELS, NUM_TILES), dtype=np.uint8)
+    cvs = np.empty((n, COND_DIM), dtype=np.float32)
+    sqs = np.empty((n, SEQ_LEN), dtype=np.int64)
+    for i, pre in enumerate(pres):
+        u8s[i], cvs[i], sqs[i] = _BATCH_EXT._finalize_cv(pre)
+    return to_model_input(u8s), cvs, sqs
 
 
 def encode_event(ev, self_seat: int) -> int:

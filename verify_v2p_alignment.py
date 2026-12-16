@@ -52,8 +52,8 @@ def main() -> int:
                 print(f"★ {sp}: 行数 {n:,} と {fb['target_action'].shape[0]:,} が違う")
                 bad += 1
                 continue
-            if int(fb.attrs["schema_version"]) != 6:
-                print(f"★ {sp}: {pb} の schema_version が 6 でない")
+            if int(fb.attrs["schema_version"]) not in (6, 7):
+                print(f"★ {sp}: {pb} の schema_version が 6/7 でない")
                 bad += 1
             diff_label = {k: 0 for k in LABELS + DESCRIBE}
             bad_cols = {}

@@ -75,6 +75,10 @@ run () {
   wait $pid
   rc=$?
   tr '\r' '\n' < "$log" | grep -a "samples/s\]" | tail -1
+  if [ $rc -eq 3 ]; then
+    echo "=== $tag は一時停止した (終了コード 3)。再開は bash stage30_pilot.sh ==="
+    return 3
+  fi
   if [ $rc -ne 0 ]; then
     echo "★ $tag が終了コード $rc で落ちた"
     tr '\r' '\n' < "$log" | grep -a -v "it/s\]$" | tail -20

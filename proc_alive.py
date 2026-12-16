@@ -25,22 +25,33 @@ import psutil
 
 
 def alive(pattern: str) -> int:
-    me = psutil.Process()
-    safe = {me.pid} | {p.pid for p in me.parents()}
-    for p in psutil.process_iter(["cmdline"]):
-        try:
-            if p.pid in safe:
-                continue
-            if any(pattern in c for c in (p.info["cmdline"] or [])):
-                return 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-    return 0
+    """1=生存 / 0=不在 / 2=プロセス一覧の取得失敗。"""
+    try:
+        me = psutil.Process()
+        safe = {me.pid} | {p.pid for p in me.parents()}
+        scanned = 0
+        for p in psutil.process_iter(["cmdline"]):
+            try:
+                if p.pid in safe:
+                    continue
+                cl = p.info["cmdline"]
+                scanned += 1
+                if any(pattern in c for c in (cl or [])):
+                    return 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return 0 if scanned > 0 else 2
+    except Exception:
+        return 2
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("usage: python proc_alive.py <目印>", file=sys.stderr)
         sys.exit(2)          # 使い方の誤りは 0/1 とは別の値にする
-    n = alive(sys.argv[1])
-    sys.exit(0 if n else 1)
+    rc = alive(sys.argv[1])
+    if rc == 1:
+        sys.exit(0)
+    if rc == 0:
+        sys.exit(1)
+    sys.exit(2)

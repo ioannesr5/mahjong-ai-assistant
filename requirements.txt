@@ -1,0 +1,10 @@
+torch==2.4.1
+torch-directml==0.2.5.dev240914
+numpy==2.2.6
+h5py==3.16.0
+pymahjong==1.1.2
+mahjong==2.0.0
+psutil==7.2.2
+pytest==9.1.1
+matplotlib
+tqdm

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import gzip
 import hashlib
 import json
 import multiprocessing as mp
@@ -32,7 +33,7 @@ from tqdm import tqdm
 
 import actions as A
 from feature_extractor import MahjongFeatureExtractor256
-from mjai_parser import MjaiReplayParser, ReplayFormatError
+from mjai_parser import MjaiReplayParser, ReplayFormatError, UnknownTileError
 from state_codec import (
     BIN_CHANNELS,
     CTX_CHANNELS,
@@ -85,16 +86,21 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "actor": ((), "int8"),
 }
 
-# 【特徴量 v2 = schema 6 2026-09-16】定義は 特征v2规格.md。状態は (130, 34) uint8 の 1 列
-# (読み出し時に channel_scale を掛ける)、条件ベクトル 66、事件列 128。ラベルと元情報の列は schema 5 と同じ。
-SCHEMA_VERSION_V2 = 6
+# 【特徴量 v2 = schema 7 2026-12-03】定義は 特征v2规格.md。
+# 130 チャネルのうち 124 の二値チャネルを 16 バイトへ無損失ビットパックし、残り 6 の計数チャネルと分けて保存する。
+# schema 6 との互換は読み出し側で保つ。
+SCHEMA_VERSION_V2 = 7
 FEATURE_VERSION_V2 = "v2"
 FIELDS_V2: dict[str, tuple[tuple[int, ...], str]] = {
-    "state_u8": ((130, NUM_TILES), "uint8"),
+    "state_v2_bin": ((16, NUM_TILES), "uint8"),
+    "state_v2_cnt": ((6, NUM_TILES), "uint8"),
     "cond_vec": ((66,), "float32"),
     "seq_hist": ((128,), "int16"),
     **{k: v for k, v in FIELDS.items()
-       if k not in ("state_bin", "state_ctx", "state_dec", "cond_vec", "seq_hist")},
+       if k not in ("state_bin", "state_ctx", "state_dec", "cond_vec", "seq_hist",
+                    "target_waits", "target_danger")},
+    "target_waits": ((102,), "uint8"),
+    "target_danger": ((102,), "uint8"),
 }
 
 
@@ -138,8 +144,12 @@ def samples_to_arrays(samples, game_id: int, features: str = "v1") -> dict[str, 
     features="v2" のとき Sample.state_2d には (130, 34) uint8 が入っている (mjai_parser._emit)。
     """
     if features == "v2":
+        from feature_extractor_v2 import pack_state_v2
+        u8 = np.stack([s.state_2d for s in samples]).astype(np.uint8)
+        v2_bin, v2_cnt = pack_state_v2(u8)
         head = {
-            "state_u8": np.stack([s.state_2d for s in samples]).astype(np.uint8),
+            "state_v2_bin": v2_bin,
+            "state_v2_cnt": v2_cnt,
             "cond_vec": np.stack([s.cond_vec for s in samples]).astype(np.float32),
             "seq_hist": np.stack([s.seq_hist for s in samples]).astype(np.int16),
         }
@@ -152,6 +162,16 @@ def samples_to_arrays(samples, game_id: int, features: str = "v1") -> dict[str, 
             "cond_vec": np.stack([s.cond_vec for s in samples]).astype(np.float32),
             "seq_hist": np.stack([s.seq_hist for s in samples]).astype(np.int16),
         }
+    if features == "v2":
+        tail_wd = {
+            "target_waits": np.rint(np.stack([s.waits for s in samples])).astype(np.uint8),
+            "target_danger": np.rint(np.stack([s.danger for s in samples]) * 10.0).astype(np.uint8),
+        }
+    else:
+        tail_wd = {
+            "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
+            "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
+        }
     return {
         **head,
         "target_action": np.array([s.action for s in samples], dtype=np.int16),
@@ -160,12 +180,11 @@ def samples_to_arrays(samples, game_id: int, features: str = "v1") -> dict[str, 
         "target_score": np.array([s.score_hand for s in samples], dtype=np.float32),
         "target_score_final": np.array([s.score_final for s in samples], dtype=np.float32),
         "target_tenpai": np.stack([s.tenpai for s in samples]).astype(np.float32),
-        "target_danger": np.stack([s.danger for s in samples]).astype(np.float32),
         "target_dealin_pt": np.rint(
             np.stack([s.dealin_pt for s in samples]) / 100.0).astype(np.int16),
         "target_kyoku_outcome": np.array([s.kyoku_outcome for s in samples], dtype=np.int8),
         "actor_skill": np.array([s.actor_skill for s in samples], dtype=np.float32),
-        "target_waits": np.stack([s.waits for s in samples]).astype(np.float32),
+        **tail_wd,
         "game_id": np.full(len(samples), game_id, dtype=np.int32),
         "kyoku_id": np.array([s.kyoku_index for s in samples], dtype=np.int16),
         "step_id": np.array([s.step_index for s in samples], dtype=np.int16),
@@ -239,7 +258,9 @@ def _worker_init(call_negative_rate: float, seed: int, skill_path: str | None = 
     global _WORKER_PARSER, _WORKER_FEATURES
     _use_utf8_stdout()
     skill = None
-    if skill_path and os.path.exists(skill_path):
+    if skill_path:
+        if not os.path.exists(skill_path):
+            raise FileNotFoundError(f"skill_index が見つかりません: {skill_path}")
         import json as _json
         with open(skill_path, encoding='utf-8') as fh:
             skill = _json.load(fh).get('index')
@@ -265,7 +286,7 @@ def _worker_parse(item):
     game_id, path = item
     try:
         samples = _WORKER_PARSER.parse_file(path)
-    except (ReplayFormatError, ValueError, KeyError, IndexError) as exc:
+    except (ReplayFormatError, UnknownTileError, json.JSONDecodeError, gzip.BadGzipFile, EOFError) as exc:
         return None, type(exc).__name__
     if not samples:
         return None, "EmptyReplay"

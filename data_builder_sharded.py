@@ -67,8 +67,8 @@ CONFIG = "build_config.json"
 # 分片の中身に効くソース。これが変われば同じ分片は作れないので、再開を拒む
 CODE_FILES = ("data_builder.py", "data_builder_sharded.py", "mjai_parser.py",
               "feature_extractor.py", "state_codec.py", "actions.py",
-              # 特徴量 v2 (2026-09-16)。shanten_tables.npz はここの shanten_fast.py の摘要で作り直される
-              "feature_extractor_v2.py", "hand_efficiency.py", "shanten_fast.py")
+              # 特徴量 v2 (2026-09-16) と放銃点数 (dealin_value.py)
+              "feature_extractor_v2.py", "hand_efficiency.py", "shanten_fast.py", "dealin_value.py")
 
 
 def list_logs(d: str) -> list[str]:
@@ -113,11 +113,23 @@ def shard_name(split: str, k: int) -> str:
     return f"{split}_shard_{k:04d}.h5"
 
 
+def safe_replace(src: str, dst: str, retries: int = 5, delay: float = 1.5) -> None:
+    """Windows でウイルス対策等の読みハンドルと衝突した際のリトライ付き原子的置換。"""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 def atomic_write_json(path: str, obj) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    safe_replace(tmp, path)
 
 
 def load_expected_digests(src: str) -> dict[str, str]:
@@ -292,7 +304,7 @@ def _worker_init_quiet(call_negative_rate: float, seed: int, skill_path: str | N
 
 
 def state_column(features: str) -> str:
-    return "state_u8" if features == "v2" else "state_bin"
+    return "state_v2_bin" if features == "v2" else "state_bin"
 
 
 def shard_status(path: str, split: str, k: int, files: list[str], first_game: int,
@@ -343,13 +355,16 @@ def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_
             writer.append(arrays)
             if writer.n >= next_verify:
                 if features == "v2":
-                    from feature_extractor_v2 import to_model_input
-                    restored = to_model_input(arrays["state_u8"][0])
+                    from feature_extractor_v2 import unpack_to_model_input_v2
+                    restored = unpack_to_model_input_v2(arrays["state_v2_bin"][0], arrays["state_v2_cnt"][0])
                     assert restored.shape == (130, 4, 9), restored.shape
                 else:
                     restored = DB.unpack_state(arrays["state_bin"][0], arrays["state_ctx"][0],
                                                arrays["state_dec"][0])
                     assert restored.shape == (256, 4, 9), restored.shape
+                assert not np.isnan(arrays["cond_vec"]).any(), "cond_vec に NaN が含まれる"
+                rows_idx = np.arange(len(arrays["target_action"]))
+                assert (arrays["legal_mask"][rows_idx, arrays["target_action"]] == 1).all(), "正解手が非合法"
                 next_verify = writer.n + verify_every
         stopper.tick()
         # 最後の対局まで書けたなら、合図があっても分片は完成させる (境界で止まる)
@@ -357,13 +372,18 @@ def build_shard(pool, split, k, files, first_game, out_dir, compression, verify_
             writer.h5.close()
             os.remove(tmp)
             return None
+    n_fail = sum(failures.values())
+    if n_fail > max(5, int(0.01 * len(items))):
+        writer.h5.close()
+        os.remove(tmp)
+        raise RuntimeError(f"分片 {split} {k:04d} の解析失敗が多すぎる ({n_fail}/{len(items)}): {dict(failures)}")
     report = writer.close({
         **meta, "split": split, "shard_index": k, "shard_first_game": first_game,
         "shard_num_games": len(files), "source_manifest_sha256": DB.manifest_digest(files),
         "shard_order_sha256": ordered_digest(files),
         "shard_failures": json.dumps(dict(failures)), "shard_complete": 1,
     })
-    os.replace(tmp, final)
+    safe_replace(tmp, final)
     return {"rows": report["num_samples"], "failures": dict(failures)}
 
 
@@ -405,7 +425,7 @@ def assemble_split(out_dir: str, split: str, shard_list, meta: dict, features: s
                            "sharded": 1, "num_shards": len(shard_list),
                            "report": json.dumps(report, ensure_ascii=False)}.items():
             f.attrs[key] = value
-    os.replace(tmp, final)
+    safe_replace(tmp, final)
 
     with h5py.File(final, "r") as f:
         if f["target_action"].shape[0] != total:
@@ -518,6 +538,9 @@ def run(cli) -> int:
             "seed": cli.seed, "call_negative_rate": cli.call_negative_rate}
 
     if done < total:
+        if cli.features == "v2":
+            import shanten_fast
+            shanten_fast._tables()
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=cli.workers, initializer=_worker_init_quiet,
                       initargs=(cli.call_negative_rate, cli.seed, cli.skill_index, cli.features)) as pool:

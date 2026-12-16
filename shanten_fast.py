@@ -246,9 +246,28 @@ def build_tables(path: str = _TABLE_PATH) -> dict:
     index = np.full(5**9, -1, dtype=np.int32)
     index[np.array(keys, dtype=np.int64)] = np.arange(rows, dtype=np.int32)
     tables = {"index": index, "v": v, "m": m, "pp": pp, "c": c, "digest": np.array(_source_digest())}
-    tmp = path + ".tmp.npz"
+    tmp = f"{path}.{os.getpid()}.tmp.npz"
     np.savez_compressed(tmp, **tables)
-    os.replace(tmp, path)
+    import time as _time
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return tables
+        except PermissionError:
+            if os.path.exists(path):
+                try:
+                    with np.load(path) as z:
+                        if str(z["digest"]) == _source_digest():
+                            try:
+                                os.remove(tmp)
+                            except OSError:
+                                pass
+                            return tables
+                except Exception:
+                    pass
+            if attempt == 4:
+                raise
+            _time.sleep(0.5 * (attempt + 1))
     return tables
 
 

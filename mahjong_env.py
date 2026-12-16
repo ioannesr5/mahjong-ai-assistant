@@ -168,7 +168,10 @@ class MultiAgentMahjongEnvWrapper:
     """半荘累計制ラッパー。公開情報を自前で追跡し、SL と同一の抽出器で特徴を作る。"""
 
     def __init__(self, extractor: MahjongFeatureExtractor256 | None = None,
-                 seat_features: tuple[str, ...] = ("v1", "v1", "v1", "v1")):
+                 seat_features: tuple[str, ...] = ("v1", "v1", "v1", "v1"),
+                 track_shanten: bool = False,
+                 strict_rules: bool = False,
+                 defer_v2_extract: bool = False):
         self.env = pymahjong.MahjongEnv()
         self.extractor = extractor or MahjongFeatureExtractor256()
         # 【特徴量 v2 2026-09-17】席ごとにどちらの特徴量を作るか。v2 の席が 1 つでもあれば
@@ -177,10 +180,14 @@ class MultiAgentMahjongEnvWrapper:
             raise ValueError(f"seat_features が不正: {seat_features}")
         self.seat_features = tuple(seat_features)
         self.use_v2 = "v2" in self.seat_features
+        self.all_v2 = all(v == "v2" for v in self.seat_features)
+        self.track_shanten = bool(track_shanten)
+        self.strict_rules = bool(strict_rules)
+        self.defer_v2_extract = bool(defer_v2_extract)
         self.v2_log = EngineEventLog()
         self._extractor_v2 = FeatureExtractorV2() if self.use_v2 else None
         self._drawn_before_discard: dict[int, str | None] = {i: None for i in range(4)}
-        self.shanten_calc = Shanten()
+        self.shanten_calc = Shanten() if self.track_shanten else None
         self._seed_base = None
         self.reset_hanchan()
 
@@ -277,26 +284,27 @@ class MultiAgentMahjongEnvWrapper:
         """行動プレイヤーの観測から、追跡だけでは得られない情報 (ドラ表示牌) を更新する"""
         if self.env.is_over():
             return
-        obs = self.env.get_obs(self.current_player)
-        indicators = obs[OBS_DORA_INDICATOR].sum(axis=0).astype(int)
-        revealed: list[str] = []
-        for tile_id in range(34):
-            revealed.extend([TILE_ID_TO_STR[tile_id]] * int(indicators[tile_id]))
-        if len(revealed) != len(self.dora_indicators):
-            self.dora_indicators = revealed
+        if not self.all_v2 or self.track_shanten:
+            obs = self.env.get_obs(self.current_player)
+            indicators = obs[OBS_DORA_INDICATOR].sum(axis=0).astype(int)
+            revealed: list[str] = []
+            for tile_id in range(34):
+                revealed.extend([TILE_ID_TO_STR[tile_id]] * int(indicators[tile_id]))
+            if len(revealed) != len(self.dora_indicators):
+                self.dora_indicators = revealed
 
-        # ツモ牌の推定: 直前に記録した手牌枚数との差分
-        seat = self.seats[self.current_player]
-        counts = obs[OBS_HAND_COUNTS].sum(axis=0).astype(np.int32)
-        delta = counts - seat.hand_counts
-        drawn_ids = np.nonzero(delta > 0)[0]
-        if int(counts.sum()) % 3 == 2 and len(drawn_ids) == 1 and int(delta[drawn_ids[0]]) == 1:
-            self._drawn_tile[self.current_player] = TILE_ID_TO_STR[int(drawn_ids[0])]
-        elif int(counts.sum()) % 3 != 2:
-            self._drawn_tile[self.current_player] = None
-        seat.hand_counts = counts
-        self._reconcile_melds(obs, self.current_player)
-        self._reconcile_discards()
+            # ツモ牌の推定: 直前に記録した手牌枚数との差分
+            seat = self.seats[self.current_player]
+            counts = obs[OBS_HAND_COUNTS].sum(axis=0).astype(np.int32)
+            delta = counts - seat.hand_counts
+            drawn_ids = np.nonzero(delta > 0)[0]
+            if int(counts.sum()) % 3 == 2 and len(drawn_ids) == 1 and int(delta[drawn_ids[0]]) == 1:
+                self._drawn_tile[self.current_player] = TILE_ID_TO_STR[int(drawn_ids[0])]
+            elif int(counts.sum()) % 3 != 2:
+                self._drawn_tile[self.current_player] = None
+            seat.hand_counts = counts
+            self._reconcile_melds(obs, self.current_player)
+            self._reconcile_discards()
         if self.use_v2:
             self.v2_log.sync(self.env.t)
 
@@ -422,6 +430,13 @@ class MultiAgentMahjongEnvWrapper:
             tile_id = action_id
             tile_str = TILE_ID_TO_STR[tile_id]
         drawn = self._drawn_tile.get(seat_id)
+        if self.use_v2 and not self._in_riichi_stage2():
+            eng_hand = list(self.env.t.players[seat_id].hand)
+            evs = self.v2_log.events
+            after_call = bool(evs and evs[-1][0] == "call" and evs[-1][1] == seat_id
+                              and evs[-1][3] in ("chi", "pon"))
+            if len(eng_hand) % 3 == 2 and not after_call:
+                drawn = eng_hand[-1].to_string()
         tsumogiri = drawn is not None and drawn == TILE_ID_TO_STR[tile_id]
         seat.discards.append(tile_str)
         seat.is_tsumogiri.append(tsumogiri)
@@ -543,19 +558,29 @@ class MultiAgentMahjongEnvWrapper:
 
     def _get_state_dict(self):
         if self.env.is_over():
+            if self.seat_features[self.current_player] == "v2":
+                return {
+                    "state_2d": np.zeros((130, 4, 9), dtype=np.float32),
+                    "cond_vec": np.zeros(66, dtype=np.float32),
+                    "seq_hist": np.full(128, 990, dtype=np.int64),
+                }
             return {
                 "state_2d": np.zeros((256, 4, 9), dtype=np.float32),
                 "cond_vec": np.zeros(16, dtype=np.float32),
                 "seq_hist": np.full(72, 272, dtype=np.int64),
             }
-        self._update_shanten_metric()
+        if self.track_shanten:
+            self._update_shanten_metric()
         if self.seat_features[self.current_player] == "v2":
-            return self._extractor_v2.extract(build_state_v2(self))
+            gs = build_state_v2(self)
+            if self.defer_v2_extract:
+                return {"_gs_v2": gs}
+            return self._extractor_v2.extract(gs)
         return self.extractor.extract(self._game_state())
 
     def _update_shanten_metric(self):
         """p0 のシャンテン進速 (報酬シェーピング用メトリクス) を更新する"""
-        if self.current_player != 0:
+        if self.current_player != 0 or self.shanten_calc is None:
             return
         obs = self.env.get_obs(0)
         tiles34 = obs[OBS_HAND_COUNTS].sum(axis=0).astype(np.int32)
@@ -578,6 +603,29 @@ class MultiAgentMahjongEnvWrapper:
             for act in self.env.get_valid_actions():
                 if 0 <= act < A.N_ACTIONS:
                     mask[act] = 1.0
+            # pymahjong は赤5が存在しない牌のポン/チーでも PON_RED / CHI_*_RED を合法に含めるため、
+            # v2 席の通常応答 (phase 4..7) では実手牌の赤5保有に応じてフィルタする。
+            if self.seat_features[self.current_player] == "v2":
+                t = self.env.t
+                if 4 <= int(t.get_phase()) < 8:
+                    sel = t.get_selected_action_tile()
+                    if sel is not None:
+                        from mjai_parser import available_chi_actions, available_pon_kan_actions
+                        hand = [x.to_string() for x in t.players[self.current_player].hand]
+                        target = sel.to_string()
+                        pon_ok = set(available_pon_kan_actions(hand, target, strict_red=True))
+                        for a in (A.PON, A.PON_RED):
+                            if mask[a] and a not in pon_ok:
+                                mask[a] = 0.0
+                        chi_ok = set(available_chi_actions(hand, target, strict_red=True))
+                        for a in A.CHI_ACTIONS:
+                            if mask[a] and a not in chi_ok:
+                                mask[a] = 0.0
+                        # フォールバック: 全部消えてしまった場合だけ元のポン/チーを戻す
+                        if mask.sum() == 0:
+                            for act in self.env.get_valid_actions():
+                                if 0 <= act < A.N_ACTIONS:
+                                    mask[act] = 1.0
         return mask
 
     # ------------------------------------------------------------------ step
@@ -681,11 +729,14 @@ class MultiAgentMahjongEnvWrapper:
         """
         親の移動・本場・供託・場風を進める。deltas はこの局の点数変動。
         """
-        renchan = self.last_winner == self.oya
-        if self.last_winner is None:
-            # 流局: 親が聴牌なら連荘。点数変動の符号で近似する
-            # (全員聴牌 / 全員不聴で変動 0 の場合も慣例どおり連荘扱いとする)
-            renchan = int(deltas[self.oya]) >= 0
+        if self.strict_rules:
+            renchan = bool(self.env.t.get_result().renchan)
+        else:
+            renchan = self.last_winner == self.oya
+            if self.last_winner is None:
+                # 流局: 親が聴牌なら連荘。点数変動の符号で近似する
+                # (全員聴牌 / 全員不聴で変動 0 の場合も慣例どおり連荘扱いとする)
+                renchan = int(deltas[self.oya]) >= 0
 
         if self.last_winner is None or renchan:
             self.honba += 1

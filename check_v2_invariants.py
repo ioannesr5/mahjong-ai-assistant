@@ -37,6 +37,22 @@ class CheckingParser(MjaiReplayParser):
         super().__init__(F.FeatureExtractorV2(), label_version=2, rng=np.random.default_rng(0))
         self.stats: Counter = Counter()
         self.violations: list[str] = []
+        self._game_total: int | None = None
+
+    def _reset_kyoku(self, event: dict) -> None:
+        super()._reset_kyoku(event)
+        if self._game_total is None:
+            self._game_total = sum(p.score for p in self.players) + self.kyotaku * 1000
+
+    def _settle_multi(self, deltas: list[int], winners: set[int] | None = None,
+                      losers: set[int] | None = None):
+        out = super()._settle_multi(deltas, winners=winners, losers=losers)
+        if self._game_total is not None:
+            rem_kyotaku = 0 if winners else self.kyotaku * 1000
+            total = sum(p.score for p in self.players) + rem_kyotaku
+            if total != self._game_total:
+                self.violations.append(f"局終了時の合計点不一致: {total} != {self._game_total}")
+        return out
 
     def _emit(self, seat, action, legal_mask, decision_type, last_tile=None, last_actor=None,
               drawn_tile=None, hand_override=None):
@@ -44,10 +60,33 @@ class CheckingParser(MjaiReplayParser):
         super()._emit(seat, action, legal_mask, decision_type, last_tile, last_actor, drawn_tile, hand_override)
         if len(self.kyoku_samples) == before:
             return
+        sample = self.kyoku_samples[-1]
         gs = self._game_state(seat, decision_type, last_tile, last_actor, drawn_tile, hand_override)
         out = self.extractor.extract(gs)
         T, cv = out["state_u8"], out["cond_vec"]
         self.stats["samples"] += 1
+
+        if legal_mask[A.ANKAN] > 0.5:
+            self.stats["ankan_legal"] += 1
+            if action == A.ANKAN:
+                self.stats["ankan_taken"] += 1
+        if legal_mask[A.KAKAN] > 0.5:
+            self.stats["kakan_legal"] += 1
+            if action == A.KAKAN:
+                self.stats["kakan_taken"] += 1
+
+        if len(gs.closed_hand) % 3 == 1 and round(float(cv[59]) * 8) == 0:
+            if T[F.CH_EFF_PON].any() or T[F.CH_EFF_CHI].any():
+                self.violations.append("3n+1 聴牌(shanten=0)なのに CH_EFF_PON/CH_EFF_CHI が立っている")
+
+        gen, rpass, sturn = F.pass_sets(gs)
+        S_all = gen | rpass | sturn
+        dng = sample.danger.reshape(3, 34)
+        dl = sample.dealin_pt.reshape(3, 34)
+        for rel in (1, 2, 3):
+            opp = (seat + rel) % 4
+            if (dng[rel - 1][S_all[opp]] > 0).any() or (dl[rel - 1][S_all[opp]] > 0).any():
+                self.violations.append(f"他家 {opp} の S (振聴/現物) 牌に danger>0 または dealin_pt>0 がある")
 
         unseen = T[F.CH_UNSEEN : F.CH_UNSEEN + 4].sum(axis=0).astype(int)
         others = np.zeros(34, dtype=int)
@@ -61,7 +100,6 @@ class CheckingParser(MjaiReplayParser):
         if action == A.RON and last_tile is not None:
             self.stats["ron"] += 1
             t = parse_tile(last_tile)[0]
-            gen, rpass, sturn = F.pass_sets(gs)
             if gen[seat, t] or rpass[seat, t] or sturn[seat, t]:
                 kind = "現物" if gen[seat, t] else ("立直後通過" if rpass[seat, t] else "同巡通過")
                 self.violations.append(f"ロン牌 {last_tile} が和了者の S ({kind}) に入っている")
@@ -109,6 +147,10 @@ def main() -> int:
                 if sum(errors.values()) <= 5:
                     print("例外:", name, err)
     print(f"{args.files} 局 {time.time() - t0:.0f} 秒  {dict(total)}  例外 {dict(errors)}")
+    if total["ankan_legal"] > 0:
+        print(f"  P(ANKAN|legal) = {total['ankan_taken'] / total['ankan_legal']:.3f} ({total['ankan_taken']}/{total['ankan_legal']})")
+    if total["kakan_legal"] > 0:
+        print(f"  P(KAKAN|legal) = {total['kakan_taken'] / total['kakan_legal']:.3f} ({total['kakan_taken']}/{total['kakan_legal']})")
     print(f"違反 {len(violations)} 件")
     for v in violations[:20]:
         print("  ", v)

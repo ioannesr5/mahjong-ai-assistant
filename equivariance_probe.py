@@ -71,7 +71,7 @@ def unpermute_policy(p, forward, inverse):
     out = p.clone()
     out[:, :34] = p[:, torch.from_numpy(inverse)]     # 新しい牌 j -> 元の牌
     red_dst = torch.tensor([34 + int(inverse[s * 9]) // 9 for s in range(3)])
-    out[:, red_dst] = p[:, 34:37]
+    out[:, 34:37] = p[:, red_dst]
     return out
 
 

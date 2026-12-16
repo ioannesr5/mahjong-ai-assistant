@@ -51,6 +51,7 @@ class EngineEventLog:
     def reset(self):
         self.events: list[tuple] = []
         self.n_river = [0, 0, 0, 0]
+        self.riichi_emitted = [False, False, False, False]
         self.kinds: list[list[str]] = [[], [], [], []]
         self.n_dora = 0
         self.used: set[tuple[int, int]] = set()
@@ -64,7 +65,9 @@ class EngineEventLog:
                 it = river[s][i]
                 n = int(it.number)
                 first_new.setdefault(s, n)
-                if it.riichi:
+                # pymahjong の river[i].riichi は宣言牌以降の全捨牌で True のため、初回のみ積む
+                if it.riichi and not self.riichi_emitted[s]:
+                    self.riichi_emitted[s] = True
                     new.append(((n, 0.0), ("riichi", s, None, None)))
                 new.append(((n, 1.0), ("discard", s, it.tile.to_string(), not it.fromhand)))
             self.n_river[s] = len(river[s])
@@ -111,19 +114,39 @@ class EngineEventLog:
         self.events.extend(ev for _, ev in new)
 
 
-def _apply_pending_kan(w, me, pk, players, events) -> None:
-    """搶槓の応答: エンジンがまだ反映していない槓を、牌譜と同じく副露と事件列に入れる。"""
-    import actions as A
+def _apply_pending_kan(w, me, phase: int, pk, players, events) -> None:
+    """搶槓 (phase 8..15) の応答: エンジンがまだ反映していない槓を、牌譜と同じく副露と事件列に入れる。"""
     from mahjong_env import OBS_LATEST_ACTION_TILE, TILE_ID_TO_STR
 
-    actor, act = pk
-    obs = w.env.get_obs(me)
-    latest = obs[OBS_LATEST_ACTION_TILE]
-    if not latest.any():
-        raise ValueError("搶槓の応答なのに観測に対象牌が無い")
-    tid = int(latest.argmax())
-    tile = TILE_ID_TO_STR[tid]
-    kind = "kakan" if act == A.KAKAN else "ankan"
+    t = w.env.t
+    kind = "kakan" if phase < 12 else "ankan"
+    try:
+        sel_tile = t.get_selected_action_tile()
+        tile = sel_tile.to_string() if sel_tile is not None else None
+    except Exception:
+        tile = None
+    if not tile:
+        obs = w.env.get_obs(me)
+        latest = obs[OBS_LATEST_ACTION_TILE]
+        if not latest.any():
+            raise ValueError("搶槓の応答なのに観測に対象牌が無い")
+        tile = TILE_ID_TO_STR[int(latest.argmax())]
+    tid = parse_tile(tile)[0]
+
+    actor = pk[0] if pk is not None else None
+    if actor is None:
+        try:
+            actor = int(t.last_action.player)
+        except Exception:
+            actor = None
+    if actor is None and kind == "kakan":
+        for s, p in enumerate(players):
+            if any(ty == "pon" and parse_tile(m[0])[0] == tid for m, ty in zip(p.melds, p.meld_types)):
+                actor = s
+                break
+    if actor is None:
+        raise ValueError("搶槓の槓宣言者を特定できない")
+
     p = players[actor]
     if kind == "kakan":
         idx = [k for k, (m, ty) in enumerate(zip(p.melds, p.meld_types))
@@ -178,9 +201,9 @@ def build_state_v2(w) -> MahjongGameState:
         while events and events[-1][0] == "dora":
             events.pop()
             n_dora -= 1   # 表示牌の一覧からも外す (可視枚数を牌譜と揃える)
-        pk = getattr(w, "_pending_kan", None)
-        if pk is not None:
-            _apply_pending_kan(w, me, pk, players, events)
+        phase = int(t.get_phase())
+        if 8 <= phase < 16:
+            _apply_pending_kan(w, me, phase, getattr(w, "_pending_kan", None), players, events)
         for ev in reversed(events):
             if ev[0] == "discard" or (ev[0] == "call" and ev[3] in ("kakan", "ankan")):
                 last_actor, last_tile = ev[1], ev[2]
@@ -192,7 +215,13 @@ def build_state_v2(w) -> MahjongGameState:
         # 立直の第 2 段階: エンジンの手はまだ 14 枚で宣言牌は河に無い。ツモ牌は打牌の記録時に消えるので控えを使う
         drawn = w._drawn_before_discard.get(me)
     elif decision != DECISION_RESPONSE:
-        drawn = w._drawn_tile.get(me)
+        eng_hand = list(t.players[me].hand)
+        after_call = bool(events and events[-1][0] == "call" and events[-1][1] == me
+                          and events[-1][3] in ("chi", "pon"))
+        if len(eng_hand) % 3 == 2 and not after_call:
+            drawn = eng_hand[-1].to_string()
+        else:
+            drawn = w._drawn_tile.get(me)
 
     return MahjongGameState(
         self_seat=me,

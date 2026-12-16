@@ -13,7 +13,7 @@ from reward import RewardConfig, hanchan_rank_bonus, rank_of
 def rollout():
     """ランダム打ちで数半荘まわし、各ステップで追跡の整合性を検証した結果を集める"""
     env = MultiAgentMahjongEnvWrapper()
-    state, mask, _ = env.reset_hanchan()
+    state, mask, _ = env.reset_hanchan(seed=1000)
     rng = np.random.default_rng(20260818)
     results = {
         "hanchan": [],
@@ -33,10 +33,10 @@ def rollout():
         for seat in env.seats:
             results["meld_types"].update(seat.meld_types)
         if done:
-            results["hanchan"].append(info["final_scores"])
+            results["hanchan"].append((info["final_scores"], int(env.kyotaku)))
             results["kyoku_counts"].append(env.kyoku_count)
             results["reconcile_added"] += env.reconcile_added
-            state, mask, _ = env.reset_hanchan()
+            state, mask, _ = env.reset_hanchan(seed=1000 + len(results["hanchan"]))
             if len(results["hanchan"]) >= 8:
                 break
     return results
@@ -49,8 +49,8 @@ def test_scores_are_conserved_across_the_hanchan(rollout):
     (「平均順位 1.94 なのに平均素点 -355」という矛盾の原因)
     """
     assert rollout["hanchan"], "半荘が 1 つも終わっていない"
-    for scores in rollout["hanchan"]:
-        assert sum(scores) == 100000, scores
+    for scores, kyotaku in rollout["hanchan"]:
+        assert sum(scores) + kyotaku * 1000 == 100000, (scores, kyotaku)
 
 
 def test_hanchan_runs_through_south_round(rollout):

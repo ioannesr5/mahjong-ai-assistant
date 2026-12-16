@@ -27,13 +27,15 @@ class FiLMResBlock2D(nn.Module):
         self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
         self.bn2 = nn.BatchNorm2d(channels)
         self.dropout = nn.Dropout2d(p=dropout_p)
+        self._no_dropout = dropout_p == 0.0
         self.film_gen = nn.Linear(cond_dim, channels * 2)
         self.res_scale = res_scale
 
     def forward(self, x, cond):
         residual = x
         out = F.relu(self.bn1(self.conv1(x)))
-        out = self.dropout(out)
+        if not self._no_dropout:
+            out = self.dropout(out)
         out = self.bn2(self.conv2(out))
         film_params = self.film_gen(cond).view(x.size(0), -1, 1, 1)
         gamma, beta = film_params.chunk(2, dim=1)
@@ -56,8 +58,9 @@ class DirectMLSafeTransformerLayer(nn.Module):
         self.dropout = nn.Dropout(dropout)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
+        self._no_dropout = dropout == 0.0
 
-    def forward(self, src):
+    def forward(self, src, key_mask_f=None, attn_bias=None):
         B, T, C = src.size()
         qkv = self.qkv(src)
         q, k, v = qkv.chunk(3, dim=-1)
@@ -65,45 +68,163 @@ class DirectMLSafeTransformerLayer(nn.Module):
         k = k.view(B, T, self.nhead, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.nhead, self.head_dim).transpose(1, 2)
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        attn_weights = self.dropout1(F.softmax(scores, dim=-1))
+        if attn_bias is not None:
+            scores = scores + attn_bias
+        if key_mask_f is not None:
+            # key_mask_f: (B, 1, 1, T) — 有効位置が 1.0、パディングが 0.0
+            scores = scores + (1.0 - key_mask_f) * -1e9
+        attn_weights = F.softmax(scores, dim=-1)
+        if not self._no_dropout:
+            attn_weights = self.dropout1(attn_weights)
         attn_out = self.out_proj(torch.matmul(attn_weights, v).transpose(1, 2).contiguous().view(B, T, C))
-        src = self.norm1(src + self.dropout2(attn_out))
-        ff_out = self.linear2(self.dropout(F.relu(self.linear1(src))))
-        return self.norm2(src + self.dropout(ff_out))
+        if not self._no_dropout:
+            attn_out = self.dropout2(attn_out)
+        src = self.norm1(src + attn_out)
+        ff_in = F.relu(self.linear1(src))
+        if not self._no_dropout:
+            ff_in = self.dropout(ff_in)
+        ff_out = self.linear2(ff_in)
+        if not self._no_dropout:
+            ff_out = self.dropout(ff_out)
+        return self.norm2(src + ff_out)
+
+
+def _build_v2_suit_equiv_tables(vocab_size: int = 991) -> tuple[torch.Tensor, torch.Tensor]:
+    """v2 系列語彙 (0..990) を (花色等変な正規 ID, 花色 0/1/2 または -1) に写す表を作る。"""
+    canon: dict[tuple, int] = {}
+    canon_ids = []
+    suits = []
+    for tok in range(vocab_size):
+        if tok < 272:
+            tid, rest = tok // 8, tok % 8
+            s = tid // 9 if tid < 27 else -1
+            key = ("disc", tid % 9 if tid < 27 else tid, rest)
+        elif tok < 952:
+            x = tok - 272
+            ctype, rest_c = x // 136, x % 136
+            tid, r = rest_c // 4, rest_c % 4
+            s = tid // 9 if tid < 27 else -1
+            key = ("call", ctype, tid % 9 if tid < 27 else tid, r)
+        elif tok < 956:
+            s = -1
+            key = ("riichi", tok - 952)
+        elif tok < 990:
+            tid = tok - 956
+            s = tid // 9 if tid < 27 else -1
+            key = ("dora", tid % 9 if tid < 27 else tid)
+        else:
+            s = -1
+            key = ("pad",)
+        if key not in canon:
+            canon[key] = len(canon)
+        canon_ids.append(canon[key])
+        suits.append(s)
+    return torch.tensor(canon_ids, dtype=torch.long), torch.tensor(suits, dtype=torch.long)
 
 
 class DiscardSequenceEncoder(nn.Module):
-    def __init__(self, vocab_size=273, embed_dim=256, num_heads=8, num_layers=4, max_len=100):
+    def __init__(self, vocab_size=273, embed_dim=256, num_heads=8, num_layers=4, max_len=100,
+                 seq_dropout_p=0.1, seq_masked=False, suit_equiv=False):
         super().__init__()
-        # 【特徴量 v2 2026-09-16】填充符は語彙の最後 (v1: 273-1=272 / v2: 991-1=990)、
-        # 位置埋め込みの長さは引数。既定値では従来と 1 ビットも変わらない
-        self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=vocab_size - 1)
+        self.vocab_size = vocab_size
+        self.max_len = max_len
+        self.seq_masked = bool(seq_masked)
+        self.suit_equiv = bool(suit_equiv)
+        if suit_equiv:
+            cids, suits = _build_v2_suit_equiv_tables(vocab_size)
+            self.register_buffer("token_canon", cids)
+            self.register_buffer("token_suit", suits)
+            canon_vocab = int(cids.max().item()) + 1
+            self.embedding = nn.Embedding(canon_vocab, embed_dim, padding_idx=int(cids[vocab_size - 1].item()))
+            self.same_suit_bias = nn.Parameter(torch.zeros(num_layers, num_heads, 1, 1))
+        else:
+            self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=vocab_size - 1)
         self.pos_embedding = nn.Parameter(torch.zeros(1, max_len, embed_dim))
+        if self.seq_masked:
+            self.recency_emb = nn.Parameter(torch.zeros(1, max_len, embed_dim))
         self.layers = nn.ModuleList(
-            [DirectMLSafeTransformerLayer(embed_dim, num_heads, embed_dim * 4, dropout=0.1) for _ in range(num_layers)]
+            [DirectMLSafeTransformerLayer(embed_dim, num_heads, embed_dim * 4, dropout=seq_dropout_p)
+             for _ in range(num_layers)]
         )
 
     def forward(self, x):
         seq_len = x.size(1)
-        out = self.embedding(x) + self.pos_embedding[:, :seq_len, :]
-        for layer in self.layers:
-            out = layer(out)
+        if not self.seq_masked:
+            out = self.embedding(x) + self.pos_embedding[:, :seq_len, :]
+            for layer in self.layers:
+                out = layer(out)
+            return out
+
+        pad_id = self.vocab_size - 1
+        non_pad = x != pad_id
+        lengths = non_pad.long().sum(dim=1)
+        # 全要素が pad の行があっても softmax が NaN にならないよう先頭 1 枠だけ保護する
+        first_ok = non_pad[:, :1] | (~non_pad.any(dim=1, keepdim=True))
+        safe = torch.cat([first_ok, non_pad[:, 1:]], dim=1)
+        key_mask_f = safe.to(self.pos_embedding.dtype).unsqueeze(1).unsqueeze(1)  # (B,1,1,T)
+        out_mask = non_pad.to(self.pos_embedding.dtype).unsqueeze(-1)            # (B,T,1)
+
+        pos_idx = torch.arange(seq_len, device=x.device).unsqueeze(0)
+        rec_idx = (lengths.unsqueeze(1) - 1 - pos_idx).clamp(min=0, max=self.max_len - 1)
+        rec = F.embedding(rec_idx, self.recency_emb.squeeze(0))
+
+        if self.suit_equiv:
+            cx = F.embedding(x, self.token_canon.unsqueeze(-1)).squeeze(-1)
+            tok_emb = self.embedding(cx)
+            sx = F.embedding(x, self.token_suit.unsqueeze(-1)).squeeze(-1)
+            same_suit = ((sx.unsqueeze(2) == sx.unsqueeze(1)) & (sx.unsqueeze(2) >= 0)).to(
+                self.pos_embedding.dtype
+            ).unsqueeze(1)
+        else:
+            tok_emb = self.embedding(x)
+            same_suit = None
+
+        out = (tok_emb + self.pos_embedding[:, :seq_len, :] + rec) * out_mask
+        for idx, layer in enumerate(self.layers):
+            bias = same_suit * self.same_suit_bias[idx].unsqueeze(0) if same_suit is not None else None
+            out = layer(out, key_mask_f=key_mask_f, attn_bias=bias) * out_mask
         return out
 
 
 class MahjongBeliefCrossAttention(nn.Module):
-    def __init__(self, cnn_dim=1024, seq_dim=256, num_heads=8, dropout_p=0.1):
+    def __init__(self, cnn_dim=1024, seq_dim=256, num_heads=8, dropout_p=0.1, seq_masked=False):
         super().__init__()
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=cnn_dim, kdim=seq_dim, vdim=seq_dim, num_heads=num_heads, dropout=dropout_p, batch_first=True
-        )
+        self.seq_masked = bool(seq_masked)
+        self.num_heads = num_heads
+        self.cnn_dim = cnn_dim
+        self.head_dim = cnn_dim // num_heads
+        if self.seq_masked:
+            self.q_proj = nn.Linear(cnn_dim, cnn_dim)
+            self.k_proj = nn.Linear(seq_dim, cnn_dim)
+            self.v_proj = nn.Linear(seq_dim, cnn_dim)
+            self.out_proj = nn.Linear(cnn_dim, cnn_dim)
+        else:
+            self.cross_attn = nn.MultiheadAttention(
+                embed_dim=cnn_dim, kdim=seq_dim, vdim=seq_dim, num_heads=num_heads, dropout=dropout_p, batch_first=True
+            )
         self.norm = nn.LayerNorm(cnn_dim)
         self.dropout = nn.Dropout(dropout_p)
+        self._no_dropout = dropout_p == 0.0
 
-    def forward(self, cnn_query, seq_kv):
-        q = cnn_query.unsqueeze(1)
-        attn_out, _ = self.cross_attn(q, seq_kv, seq_kv)
-        return self.norm(cnn_query + self.dropout(attn_out.squeeze(1)))
+    def forward(self, cnn_query, seq_kv, key_mask_f=None):
+        if not self.seq_masked:
+            q = cnn_query.unsqueeze(1)
+            attn_out, _ = self.cross_attn(q, seq_kv, seq_kv)
+            return self.norm(cnn_query + self.dropout(attn_out.squeeze(1)))
+        B, T, _ = seq_kv.size()
+        q = self.q_proj(cnn_query).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(seq_kv).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(seq_kv).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if key_mask_f is not None:
+            scores = scores + (1.0 - key_mask_f) * -1e9
+        attn_w = F.softmax(scores, dim=-1)
+        if not self._no_dropout:
+            attn_w = self.dropout(attn_w)
+        out = self.out_proj(torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(B, self.cnn_dim))
+        if not self._no_dropout:
+            out = self.dropout(out)
+        return self.norm(cnn_query + out)
 
 
 # 終局順位点 (ウマ)。mjai_parser.FINAL_PLACEMENT_POINTS と同じ並び。
@@ -121,12 +242,26 @@ FEATURE_ARCH = {
 
 
 def infer_arch_config(sd: dict) -> dict:
-    """重みの形から構成を **入力の形まで含めて** 読み取る (人が旗で渡すと取り違える)。
-
-    返り値はそのまま SmartMahjongMultiTaskNet(**cfg) に渡せる。
-    """
+    """重みの形から構成を **入力の形まで含めて** 読み取る (人が旗で渡すと取り違える)。"""
     blocks = {int(k.split(".")[1]) for k in sd if k.startswith("res_blocks.")}
+    is_modern = "rank_emb" in sd
+    seq_masked = "seq_encoder.recency_emb" in sd
+    if is_modern:
+        return dict(
+            arch_kind="v2_modern",
+            input_channels=int(sd["stem_suit.weight"].shape[1]),
+            cond_dim=int(sd["res_blocks.0.film_gen.weight"].shape[1]),
+            seq_vocab=int(sd["seq_encoder.token_canon"].shape[0]),
+            seq_len=int(sd["seq_encoder.pos_embedding"].shape[1]),
+            num_blocks=len(blocks),
+            value_classes=int(sd["value_head.weight"].shape[0]),
+            dealin_head=any(k.startswith("aux_dealin.") for k in sd),
+            outcome_head=any(k.startswith("aux_outcome.") for k in sd),
+            seq_masked=seq_masked,
+        )
+    seq_dropout_p = 0.0 if seq_masked else 0.1
     return dict(
+        arch_kind="legacy",
         input_channels=int(sd["conv_init.weight"].shape[1]),
         cond_dim=int(sd["res_blocks.0.film_gen.weight"].shape[1]),
         seq_vocab=int(sd["seq_encoder.embedding.weight"].shape[0]),
@@ -136,7 +271,20 @@ def infer_arch_config(sd: dict) -> dict:
         spatial_heads=any(k.startswith("tile_ctx.") for k in sd),
         dealin_head=any(k.startswith("aux_dealin.") for k in sd),
         outcome_head=any(k.startswith("aux_outcome.") for k in sd),
+        seq_masked=seq_masked,
+        seq_dropout_p=seq_dropout_p,
     )
+
+
+def build_model_from_config(cfg: dict, **overrides) -> nn.Module:
+    """infer_arch_config の返り値から対応するモデルを構築する。"""
+    kw = dict(cfg)
+    kind = kw.pop("arch_kind", "legacy")
+    kw.update(overrides)
+    if kind == "v2_modern":
+        kw.pop("spatial_heads", None)
+        return MahjongTileNetV2(**kw)
+    return SmartMahjongMultiTaskNet(**kw)
 
 
 def feature_version_of(cfg: dict) -> str:
@@ -166,10 +314,16 @@ class SmartMahjongMultiTaskNet(nn.Module):
     def __init__(self, input_channels=256, cond_dim=16, seq_vocab=273, num_blocks=18,
                  dropout_p=0.30, value_classes=1, spatial_heads=False,
                  spatial_ctx=64, spatial_width=64, dealin_head=False,
-                 outcome_head=False, seq_len=100):
+                 outcome_head=False, seq_len=100, seq_dropout_p=None, seq_masked=False,
+                 arch_kind: str = "legacy"):
         super().__init__()
         self.value_classes = value_classes
         self.spatial_heads = spatial_heads
+        self.seq_vocab = seq_vocab
+        self.seq_masked = bool(seq_masked)
+        if seq_dropout_p is None:
+            seq_dropout_p = 0.0 if self.seq_masked else 0.1
+        self.register_buffer("_placement_pts", torch.tensor(PLACEMENT_POINTS, dtype=torch.float32), persistent=False)
         self.conv_init = nn.Conv2d(input_channels, 256, kernel_size=3, padding=1, bias=False)
         self.bn_init = nn.BatchNorm2d(256)
         self.res_blocks = nn.ModuleList(
@@ -178,8 +332,12 @@ class SmartMahjongMultiTaskNet(nn.Module):
 
         self.cnn_proj = nn.Sequential(nn.Linear(256 * 4 * 9, 1024), nn.LayerNorm(1024), nn.ReLU(inplace=True))
         self.seq_encoder = DiscardSequenceEncoder(vocab_size=seq_vocab, embed_dim=256, num_heads=8, num_layers=4,
-                                                  max_len=seq_len)
-        self.cross_attention = MahjongBeliefCrossAttention(cnn_dim=1024, seq_dim=256, num_heads=8, dropout_p=dropout_p)
+                                                  max_len=seq_len, seq_dropout_p=seq_dropout_p,
+                                                  seq_masked=self.seq_masked)
+        self.cross_attention = MahjongBeliefCrossAttention(
+            cnn_dim=1024, seq_dim=256, num_heads=8,
+            dropout_p=0.0 if self.seq_masked else dropout_p, seq_masked=self.seq_masked,
+        )
         self.fusion_fc = nn.Sequential(
             nn.Linear(1024, 1024), nn.LayerNorm(1024), nn.ReLU(inplace=True), nn.Dropout(p=dropout_p)
         )
@@ -274,7 +432,15 @@ class SmartMahjongMultiTaskNet(nn.Module):
 
         cnn_query = self.cnn_proj(out_flat)
         seq_kv = self.seq_encoder(seq_hist)
-        fused = self.cross_attention(cnn_query, seq_kv)
+        if self.seq_masked:
+            pad_id = self.seq_vocab - 1
+            non_pad = seq_hist != pad_id
+            first_ok = non_pad[:, :1] | (~non_pad.any(dim=1, keepdim=True))
+            safe = torch.cat([first_ok, non_pad[:, 1:]], dim=1)
+            key_mask_f = safe.to(cnn_query.dtype).unsqueeze(1).unsqueeze(1)
+            fused = self.cross_attention(cnn_query, seq_kv, key_mask_f=key_mask_f)
+        else:
+            fused = self.cross_attention(cnn_query, seq_kv)
         hidden = self.fusion_fc(fused)
 
         v_head = self.value_head(hidden).to(torch.float32)
@@ -286,7 +452,7 @@ class SmartMahjongMultiTaskNet(nn.Module):
             aux_d = self.aux_danger(hidden_aux).to(torch.float32)
             aux_w = self.aux_waits(hidden_aux).to(torch.float32)
             if want_dealin:
-                extra = [self.aux_dealin(hidden_aux).to(torch.float32)]
+                extra = [self.aux_dealin(hidden_aux).to(torch.float32)] if self.has_dealin_head else []
                 if self.has_outcome_head:
                     extra.append(self.aux_outcome(hidden_aux).to(torch.float32))
                 return (p_out, v_head, aux_t, aux_d, aux_w, *extra)
@@ -307,14 +473,17 @@ class SmartMahjongMultiTaskNet(nn.Module):
         ).to(torch.float32)
 
         # 補助頭は rl_mode で幹を切る。地図側も切らないと切り離しにならない。
-        out_aux = out.detach() if rl_mode else out
-        g_aux = self.tile_ctx(hidden_aux)[:, :, None, None].expand(-1, -1, 4, 9)
-        feat_aux = torch.cat([out_aux, g_aux], dim=1)
+        if rl_mode:
+            out_aux = out.detach()
+            g_aux = self.tile_ctx(hidden_aux)[:, :, None, None].expand(-1, -1, 4, 9)
+            feat_aux = torch.cat([out_aux, g_aux], dim=1)
+        else:
+            feat_aux = feat
         take34 = lambda z: z.reshape(b, 3, 36)[:, :, :34].reshape(b, 102).to(torch.float32)
         aux_d = take34(self.aux_danger(feat_aux))
         aux_w = take34(self.aux_waits(feat_aux))
         if want_dealin:
-            extra = [take34(self.aux_dealin(feat_aux))]
+            extra = [take34(self.aux_dealin(feat_aux))] if self.has_dealin_head else []
             if self.has_outcome_head:
                 extra.append(self.aux_outcome(hidden_aux).to(torch.float32))
             return (p_out, v_head, aux_t, aux_d, aux_w, *extra)
@@ -329,7 +498,198 @@ class SmartMahjongMultiTaskNet(nn.Module):
         """
         if self.value_classes == 1:
             return v_head
-        w = torch.tensor(PLACEMENT_POINTS, dtype=v_head.dtype, device=v_head.device)
+        w = self._placement_pts.to(dtype=v_head.dtype, device=v_head.device)
+        return (F.softmax(v_head.float(), dim=-1).to(v_head.dtype) * w).sum(-1, keepdim=True)
+
+
+class SuitSymResBlock(nn.Module):
+    """数牌 3 花色共有の 1D 畳み込み + 字牌 1x1 + 大域プーリング + FiLM 変調ブロック。"""
+
+    def __init__(self, channels: int, cond_dim: int, res_scale: float = 0.2):
+        super().__init__()
+        self.conv_suit = nn.Conv2d(channels, channels, kernel_size=(1, 3), padding=(0, 1), bias=False)
+        self.conv_hon = nn.Conv2d(channels, channels, kernel_size=(1, 1), bias=False)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.conv_pw = nn.Conv2d(channels, channels, kernel_size=(1, 1), bias=False)
+        self.bn2 = nn.BatchNorm2d(channels)
+        self.global_proj = nn.Conv2d(channels * 2, channels, kernel_size=1)
+        self.film_gen = nn.Linear(cond_dim, channels * 2)
+        self.res_scale = res_scale
+
+    def forward(self, x: torch.Tensor, cond_inv: torch.Tensor) -> torch.Tensor:
+        B, C, _, _ = x.size()
+        suits = self.conv_suit(x[:, :, :, :27].view(B, C, 3, 9)).view(B, C, 1, 27)
+        hon = self.conv_hon(x[:, :, :, 27:])
+        h = F.relu(self.bn1(torch.cat([suits, hon], dim=-1)))
+        out = self.bn2(self.conv_pw(h))
+        g = torch.cat([out.mean(dim=-1, keepdim=True), out.amax(dim=-1, keepdim=True)], dim=1)
+        out = out + self.global_proj(g)
+        gamma, beta = self.film_gen(cond_inv).view(B, C * 2, 1, 1).chunk(2, dim=1)
+        out = (1.0 + gamma) * out + beta
+        return F.relu(out * self.res_scale + x)
+
+
+class MahjongTileNetV2(nn.Module):
+    """花色対称 1D 幹 + 34 牌逐牌 Cross-Attention による近代麻雀ネットワーク (v2_modern)。"""
+
+    def __init__(self, input_channels=130, cond_dim=66, seq_vocab=991, num_blocks=12,
+                 channels=256, value_classes=4, dealin_head=True, outcome_head=True,
+                 seq_len=128, seq_masked=True, dropout_p=0.0, arch_kind: str = "v2_modern"):
+        super().__init__()
+        self.input_channels = input_channels
+        self.cond_dim = cond_dim
+        self.seq_vocab = seq_vocab
+        self.value_classes = value_classes
+        self.has_dealin_head = dealin_head
+        self.has_outcome_head = outcome_head
+        self.channels = channels
+        self.register_buffer("_placement_pts", torch.tensor(PLACEMENT_POINTS, dtype=torch.float32), persistent=False)
+
+        self.stem_suit = nn.Conv2d(input_channels, channels, kernel_size=(1, 3), padding=(0, 1), bias=False)
+        self.stem_hon = nn.Conv2d(input_channels, channels, kernel_size=(1, 1), bias=False)
+        self.stem_bn = nn.BatchNorm2d(channels)
+        self.suit_cond_proj = nn.Linear(3, channels)
+        self.res_blocks = nn.ModuleList(
+            [SuitSymResBlock(channels, cond_dim, res_scale=0.2) for _ in range(num_blocks)]
+        )
+
+        # 花色不変な牌位置埋め込み (数牌 1..9 は 3 色で共有、字牌 7 種は固有)
+        self.rank_emb = nn.Parameter(torch.zeros(9, channels))
+        self.honor_emb = nn.Parameter(torch.zeros(7, channels))
+        self.global_queries = nn.Parameter(torch.zeros(1, 2, channels))
+
+        self.seq_encoder = DiscardSequenceEncoder(
+            vocab_size=seq_vocab, embed_dim=channels, num_heads=8, num_layers=4,
+            max_len=seq_len, seq_dropout_p=0.0, seq_masked=True, suit_equiv=True,
+        )
+
+        # 36 クエリ (34 牌 + 2 大域) が事件列を直接参照する Cross-Attention
+        self.num_heads = 8
+        self.head_dim = channels // 8
+        self.q_proj = nn.Linear(channels, channels)
+        self.k_proj = nn.Linear(channels, channels)
+        self.v_proj = nn.Linear(channels, channels)
+        self.ca_out = nn.Linear(channels, channels)
+        self.ca_same_suit_bias = nn.Parameter(torch.zeros(8, 1, 1))
+        self.ca_norm1 = nn.LayerNorm(channels)
+        self.ca_ffn1 = nn.Linear(channels, channels * 4)
+        self.ca_ffn2 = nn.Linear(channels * 4, channels)
+        self.ca_norm2 = nn.LayerNorm(channels)
+
+        q_suit = [0] * 9 + [1] * 9 + [2] * 9 + [-1] * 9  # 27..33 字牌と 34..35 大域は -1
+        self.register_buffer("_q_suit", torch.tensor(q_suit, dtype=torch.long), persistent=False)
+
+        self.cond_proj = nn.Linear(cond_dim, channels)
+        self.fusion_fc = nn.Sequential(
+            nn.Linear(channels * 5, 512), nn.LayerNorm(512), nn.ReLU(inplace=True),
+        )
+        self.tile_ctx = nn.Linear(512, 128)
+
+        def build_tile_head(out_ch: int):
+            return nn.Sequential(
+                nn.Conv2d(channels + 128, 128, 1), nn.ReLU(inplace=True),
+                nn.Conv2d(128, out_ch, 1),
+            )
+
+        self.policy_tile = build_tile_head(2)
+        self.policy_other = nn.Linear(512, 17)
+        self.aux_danger = build_tile_head(3)
+        self.aux_waits = build_tile_head(3)
+        if dealin_head:
+            self.aux_dealin = build_tile_head(3)
+        self.value_head = nn.Linear(512, value_classes)
+        self.aux_tenpai = nn.Sequential(nn.Linear(512, 256), nn.LayerNorm(256), nn.ReLU(inplace=True), nn.Linear(256, 3))
+        if outcome_head:
+            self.aux_outcome = nn.Sequential(nn.Linear(512, 256), nn.LayerNorm(256), nn.ReLU(inplace=True), nn.Linear(256, 4))
+
+    def _split_cond(self, cond_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """cond_vec (B, 66) を花色不変成分 (B, 66) と花色別成分 (B, 3, 3) に分ける。"""
+        if self.cond_dim != 66:
+            return cond_vec, cond_vec.new_zeros((cond_vec.size(0), 3, 3))
+        o1 = cond_vec[:, 33:36]
+        o2 = cond_vec[:, 42:45]
+        o3 = cond_vec[:, 51:54]
+        per_suit = torch.stack([o1, o2, o3], dim=-1)  # (B, 3 suits, 3 opps)
+        cond_inv = cond_vec.clone()
+        for off, block in ((33, o1), (42, o2), (51, o3)):
+            s_vals, _ = torch.sort(block, dim=-1)
+            cond_inv[:, off:off + 3] = s_vals
+        return cond_inv, per_suit
+
+    def forward(self, state_2d, cond_vec, seq_hist, rl_mode=False, want_dealin=False):
+        B = state_2d.size(0)
+        x = state_2d.reshape(B, self.input_channels, 36)[:, :, :34].unsqueeze(2)
+        cond_inv, per_suit = self._split_cond(cond_vec)
+
+        suits = self.stem_suit(x[:, :, :, :27].view(B, self.input_channels, 3, 9)).view(B, self.channels, 1, 27)
+        suit_bias = self.suit_cond_proj(per_suit)  # (B, 3, C)
+        suits = suits + suit_bias.transpose(1, 2).unsqueeze(2).repeat_interleave(9, dim=-1)
+        hon = self.stem_hon(x[:, :, :, 27:])
+        out = F.relu(self.stem_bn(torch.cat([suits, hon], dim=-1)))
+        for block in self.res_blocks:
+            out = block(out, cond_inv)
+
+        tile_pos = torch.cat([self.rank_emb.repeat(3, 1), self.honor_emb], dim=0).unsqueeze(0)  # (1, 34, C)
+        tile_q = out.squeeze(2).transpose(1, 2) + tile_pos  # (B, 34, C)
+        cond_emb = self.cond_proj(cond_inv)
+        glob_q = self.global_queries.expand(B, -1, -1) + cond_emb.unsqueeze(1)
+        queries = torch.cat([tile_q, glob_q], dim=1)  # (B, 36, C)
+
+        seq_kv = self.seq_encoder(seq_hist)
+        T = seq_hist.size(1)
+        non_pad = seq_hist != (self.seq_vocab - 1)
+        first_ok = non_pad[:, :1] | (~non_pad.any(dim=1, keepdim=True))
+        safe = torch.cat([first_ok, non_pad[:, 1:]], dim=1)
+        key_mask_f = safe.to(queries.dtype).unsqueeze(1).unsqueeze(1)  # (B, 1, 1, T)
+
+        q = self.q_proj(queries).view(B, 36, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(seq_kv).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(seq_kv).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        sx = F.embedding(seq_hist, self.seq_encoder.token_suit.unsqueeze(-1)).squeeze(-1)  # (B, T)
+        same_suit = ((self._q_suit.view(1, 36, 1) == sx.unsqueeze(1)) & (sx.unsqueeze(1) >= 0)).to(
+            queries.dtype
+        ).unsqueeze(1)
+        scores = scores + same_suit * self.ca_same_suit_bias.unsqueeze(0) + (1.0 - key_mask_f) * -1e9
+        attn_w = F.softmax(scores, dim=-1)
+        ca = self.ca_out(torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(B, 36, self.channels))
+        fused = self.ca_norm1(queries + ca)
+        fused = self.ca_norm2(fused + self.ca_ffn2(F.relu(self.ca_ffn1(fused))))
+
+        tile_tok = fused[:, :34, :]  # (B, 34, C)
+        glob_tok = fused[:, 34:, :].reshape(B, self.channels * 2)
+        global_h = self.fusion_fc(torch.cat([
+            glob_tok, tile_tok.mean(dim=1), tile_tok.amax(dim=1), cond_emb,
+        ], dim=-1))
+
+        g_tile = self.tile_ctx(global_h).unsqueeze(-1).expand(-1, -1, 34)
+        feat = torch.cat([tile_tok.transpose(1, 2), g_tile], dim=1).unsqueeze(2)  # (B, C+128, 1, 34)
+        pt = self.policy_tile(feat).squeeze(2)  # (B, 2, 34)
+        p_out = torch.cat([pt[:, 0, :], pt[:, 1, list(RED5_TILE_IDS)], self.policy_other(global_h)], dim=1).to(torch.float32)
+
+        global_aux = global_h.detach() if rl_mode else global_h
+        if rl_mode:
+            g_aux = self.tile_ctx(global_aux).unsqueeze(-1).expand(-1, -1, 34)
+            feat_aux = torch.cat([tile_tok.detach().transpose(1, 2), g_aux], dim=1).unsqueeze(2)
+        else:
+            feat_aux = feat
+        take34 = lambda z: z.squeeze(2).reshape(B, 102).to(torch.float32)
+
+        v_head = self.value_head(global_h).to(torch.float32)
+        aux_t = self.aux_tenpai(global_aux).to(torch.float32)
+        aux_d = take34(self.aux_danger(feat_aux))
+        aux_w = take34(self.aux_waits(feat_aux))
+        if want_dealin:
+            extra = [take34(self.aux_dealin(feat_aux))] if self.has_dealin_head else []
+            if self.has_outcome_head:
+                extra.append(self.aux_outcome(global_aux).to(torch.float32))
+            return (p_out, v_head, aux_t, aux_d, aux_w, *extra)
+        return p_out, v_head, aux_t, aux_d, aux_w
+
+    def expected_placement(self, v_head: torch.Tensor) -> torch.Tensor:
+        if self.value_classes == 1:
+            return v_head
+        w = self._placement_pts.to(dtype=v_head.dtype, device=v_head.device)
         return (F.softmax(v_head.float(), dim=-1).to(v_head.dtype) * w).sum(-1, keepdim=True)
 
 
@@ -427,7 +787,21 @@ def directml_safe_weighted_bce(logits, targets, pos_weight=1.0):
     return loss.mean()
 
 
-def directml_safe_huber(pred, target, beta: float = 1.0, reduction: str = "mean"):
+def directml_safe_stable_bce(logits, targets, pos_weight: float = 1.0, mask: torch.Tensor | None = None):
+    """clamp に依らない DirectML 安全な数値安定 BCE (|logit|>16 でも勾配が死なない)。"""
+    x = logits.float()
+    y = targets.float()
+    bce = F.relu(x) - x * y + torch.log1p(torch.exp(-x.abs()))
+    if pos_weight != 1.0:
+        bce = bce * (1.0 + (pos_weight - 1.0) * y)
+    if mask is not None:
+        m = mask.float()
+        return (bce * m).sum() / m.sum().clamp_min(1.0)
+    return bce.mean()
+
+
+def directml_safe_huber(pred, target, beta: float = 1.0, reduction: str = "mean",
+                        mask: torch.Tensor | None = None):
     """
     Huber (SmoothL1) 損失を基本演算だけで組み立てたもの。
 
@@ -449,6 +823,9 @@ def directml_safe_huber(pred, target, beta: float = 1.0, reduction: str = "mean"
     diff = pred - target
     abs_diff = diff.abs()
     loss = torch.where(abs_diff < beta, 0.5 * diff * diff / beta, abs_diff - 0.5 * beta)
+    if mask is not None:
+        w = mask.to(loss.dtype)
+        return (loss * w).sum() / w.sum().clamp(min=1e-6)
     if reduction == "none":
         return loss
     if reduction == "sum":

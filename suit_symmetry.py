@@ -24,8 +24,10 @@ import itertools
 import numpy as np
 import torch
 
-SEQ_PAD_TOKEN = 272          # feature_extractor と同じ値 (import を避けるため直書き)
+SEQ_PAD_TOKEN = 272          # v1 のパディングトークン (v2 は 990)
+SEQ_PAD_TOKEN_V2 = 990
 RED_CHANNEL_BASE = 4         # チャネル 4/5/6 = 赤5m/赤5p/赤5s
+COND_SUIT_FRAC_V2 = (33, 42, 51)
 
 ALL_PERMS = [np.array(p, dtype=np.int64) for p in itertools.permutations(range(3))]
 
@@ -41,23 +43,51 @@ def suit_permutation_tables(perm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return forward, inverse
 
 
-def permute_inputs(state_2d: torch.Tensor, seq: torch.Tensor, perm: np.ndarray):
-    """(B,256,4,9) と (B,72) を花色置換する。cond_vec は花色に依らないので触らない。"""
+def permute_inputs(state_2d: torch.Tensor, seq: torch.Tensor, perm: np.ndarray,
+                   cond_vec: torch.Tensor | None = None):
+    """v1 (256ch) / v2 (130ch) 両対応で花色置換する。cond_vec が渡されれば v2 時は併せて置換する。"""
     forward, inverse = suit_permutation_tables(perm)
+    is_v2 = state_2d.shape[1] == 130
     st = state_2d.clone()
-    st[:, :, :3, :] = state_2d[:, :, torch.from_numpy(perm.copy()).to(state_2d.device), :]
-    # 赤ドラはチャネル番号自体が花色なので、行の置換とは逆向きに付け替える
-    red = st[:, RED_CHANNEL_BASE:RED_CHANNEL_BASE + 3].clone()
-    for old_suit in range(3):
-        new_suit = int(inverse[old_suit * 9]) // 9
-        st[:, RED_CHANNEL_BASE + new_suit] = red[:, old_suit]
+    perm_t = torch.from_numpy(perm.copy()).to(state_2d.device)
+    st[:, :, :3, :] = state_2d[:, :, perm_t, :]
+    if not is_v2:
+        # v1 の赤ドラはチャネル番号自体が花色なので、行の置換とは逆向きに付け替える
+        red = st[:, RED_CHANNEL_BASE:RED_CHANNEL_BASE + 3].clone()
+        for old_suit in range(3):
+            new_suit = int(inverse[old_suit * 9]) // 9
+            st[:, RED_CHANNEL_BASE + new_suit] = red[:, old_suit]
 
     inv_t = torch.from_numpy(inverse).to(seq.device)
-    pad = seq == SEQ_PAD_TOKEN
-    tile = torch.div(seq, 8, rounding_mode="floor").clamp(0, 33)
-    rest = seq - tile * 8
-    sq = torch.where(pad, seq, inv_t[tile] * 8 + rest)
-    return st, sq, forward, inverse
+    if is_v2:
+        sq = seq.clone()
+        disc = seq < 272
+        call = (seq >= 272) & (seq < 952)
+        dora = (seq >= 956) & (seq < 990)
+        if disc.any():
+            td = seq[disc]
+            sq[disc] = inv_t[torch.div(td, 8, rounding_mode="floor")] * 8 + (td % 8)
+        if call.any():
+            x = seq[call] - 272
+            rest = x % 136
+            sq[call] = (272 + torch.div(x, 136, rounding_mode="floor") * 136
+                        + inv_t[torch.div(rest, 4, rounding_mode="floor")] * 4 + (rest % 4))
+        if dora.any():
+            sq[dora] = 956 + inv_t[seq[dora] - 956]
+    else:
+        pad = seq == SEQ_PAD_TOKEN
+        tile = torch.div(seq, 8, rounding_mode="floor").clamp(0, 33)
+        rest = seq - tile * 8
+        sq = torch.where(pad, seq, inv_t[tile] * 8 + rest)
+
+    if cond_vec is None:
+        return st, sq, forward, inverse
+
+    cv = cond_vec.clone()
+    if is_v2 and cond_vec.shape[1] == 66:
+        for o in COND_SUIT_FRAC_V2:
+            cv[:, o:o + 3] = cond_vec[:, o + perm_t]
+    return st, cv, sq, forward, inverse
 
 
 def unpermute_logits(p: torch.Tensor, inverse: np.ndarray) -> torch.Tensor:
@@ -66,7 +96,7 @@ def unpermute_logits(p: torch.Tensor, inverse: np.ndarray) -> torch.Tensor:
     inv_t = torch.from_numpy(inverse).to(p.device)
     out[:, :34] = p[:, inv_t]
     red_dst = torch.tensor([34 + int(inverse[s * 9]) // 9 for s in range(3)], device=p.device)
-    out[:, red_dst] = p[:, 34:37]
+    out[:, 34:37] = p[:, red_dst]
     return out
 
 
@@ -86,8 +116,8 @@ def symmetrized_logits(forward_fn, state_2d, cond_vec, seq, legal_mask,
         if (perm == np.arange(3)).all():
             p = forward_fn(state_2d, cond_vec, seq)
         else:
-            st, sq, _fwd, inv = permute_inputs(state_2d, seq, perm)
-            p = forward_fn(st, cond_vec, sq)
+            st, cv, sq, _fwd, inv = permute_inputs(state_2d, seq, perm, cond_vec=cond_vec)
+            p = forward_fn(st, cv, sq)
             p = unpermute_logits(p, inv)
         q = torch.softmax(p.float() + (1.0 - legal_mask) * -1e9, dim=-1)
         probs = q if probs is None else probs + q

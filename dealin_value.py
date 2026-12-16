@@ -46,6 +46,7 @@ _MELD_KIND = {
     "chi": (Meld.CHI, True),
     "pon": (Meld.PON, True),
     "minkan": (Meld.KAN, True),
+    "daiminkan": (Meld.KAN, True),
     "ankan": (Meld.KAN, False),
     "kakan": (Meld.SHOUMINKAN, True),
 }
@@ -105,6 +106,7 @@ def dealin_points(
     round_wind: int,
     seat_wind: int,
     dora_indicators: list[str],
+    is_daburu_riichi: bool = False,
 ) -> int:
     """win_tile_id (0..33) でロンされたとき、放銃者が払う点数。
 
@@ -130,6 +132,7 @@ def dealin_points(
     cfg = HandConfig(
         is_tsumo=False,
         is_riichi=is_riichi,
+        is_daburu_riichi=is_daburu_riichi,
         player_wind=WIND_BASE + seat_wind,
         round_wind=WIND_BASE + round_wind,
         options=_RULES,
@@ -155,6 +158,7 @@ def dealin_points_34(
     round_wind: int,
     seat_wind: int,
     dora_indicators: list[str],
+    is_daburu_riichi: bool = False,
 ):
     """待ち牌 34 次元 (0/1) を受けて、各牌の放銃点数 34 次元を返す。
 
@@ -165,5 +169,6 @@ def dealin_points_34(
     out = np.zeros(34, dtype=np.float32)
     for tid in np.nonzero(waits34)[0]:
         out[tid] = dealin_points(hand, melds, meld_types, int(tid), is_riichi,
-                                 round_wind, seat_wind, dora_indicators)
+                                 round_wind, seat_wind, dora_indicators,
+                                 is_daburu_riichi=is_daburu_riichi)
     return out

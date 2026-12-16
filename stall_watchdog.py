@@ -51,11 +51,12 @@ def matching(pattern: str, with_children: bool = False) -> list[psutil.Process]:
     そのまま正規表現として解釈しても同じ挙動になる。
     """
     rx = re.compile(pattern)
-    me = os.getpid()
+    me_proc = psutil.Process()
+    safe = {me_proc.pid} | {p.pid for p in me_proc.parents()}
     out = []
     for p in psutil.process_iter(["name", "cmdline"]):
         try:
-            if p.pid == me:
+            if p.pid in safe:
                 continue
             cl = p.info["cmdline"] or []
             if any(rx.search(c) for c in cl):
@@ -95,7 +96,7 @@ def now() -> str:
 
 def main() -> None:
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
     ap = argparse.ArgumentParser()
@@ -109,25 +110,25 @@ def main() -> None:
     cli = ap.parse_args()
 
     print(f"[watchdog] 開始 {now()}  完了マーカー={cli.done}  "
-          f"idle<{cli.idle_percent}% x{cli.strikes} 回で停滞と判定")
+          f"idle<{cli.idle_percent}% x{cli.strikes} 回で停滞と判定", flush=True)
     strikes = 0
     while True:
         if os.path.exists(cli.done):
-            print(f"[watchdog] 完了 {now()}  {cli.done} ができた")
+            print(f"[watchdog] 完了 {now()}  {cli.done} ができた", flush=True)
             return
 
         evals = matching(cli.pattern, with_children=True)
         chain = matching(cli.chain)
         if not evals and not chain:
             print(f"[watchdog] 連鎖が消えた {now()}  "
-                  f"対象プロセスが 1 つも居ないのに {cli.done} が無い")
+                  f"対象プロセスが 1 つも居ないのに {cli.done} が無い", flush=True)
             return
 
         # 走行の合間 (次の走行を起動する直前) は eval が居ないのが正常なので、
         # 連鎖スクリプトが生きている限り idle 判定はしない。
         if not evals:
             strikes = 0
-            print(f"[watchdog] {now()}  走行の合間 (連鎖 {len(chain)} 本は生存)")
+            print(f"[watchdog] {now()}  走行の合間 (連鎖 {len(chain)} 本は生存)", flush=True)
             time.sleep(cli.interval)
             continue
 
@@ -135,19 +136,19 @@ def main() -> None:
         if cpu < cli.idle_percent:
             strikes += 1
             print(f"[watchdog] {now()}  ★ CPU {cpu:.1f}% / プロセス {len(evals)} 個 (子孫込み)  "
-                  f"停滞の疑い {strikes}/{cli.strikes}")
+                  f"停滞の疑い {strikes}/{cli.strikes}", flush=True)
             if strikes >= cli.strikes:
-                print(f"[watchdog] 停滞と判定 {now()}")
+                print(f"[watchdog] 停滞と判定 {now()}", flush=True)
                 print(f"  プロセスは {len(evals)} 個生きているのに CPU が "
-                      f"{cli.idle_percent}% 未満の状態が {cli.strikes} 回続いた。")
+                      f"{cli.idle_percent}% 未満の状態が {cli.strikes} 回続いた。", flush=True)
                 print("  前例 (2026-08-29): worker が例外で死に、親が "
-                      "result_queue.get() で無限に待っていた。")
+                      "result_queue.get() で無限に待っていた。", flush=True)
                 return
         else:
             # 健全でも必ず 1 行残す。無言だと「番犬が生きているのか」
             # 「本当に測れているのか」が分からず、番犬自体を信用できない。
             note = "  (疑いを解除)" if strikes else ""
-            print(f"[watchdog] {now()}  CPU {cpu:.1f}% / プロセス {len(evals)} 個{note}")
+            print(f"[watchdog] {now()}  CPU {cpu:.1f}% / プロセス {len(evals)} 個{note}", flush=True)
             strikes = 0
         time.sleep(cli.interval)
 

@@ -73,7 +73,12 @@ def sharded_status(d: str) -> tuple[bool, str]:
                                "(VDS はその範囲を黙って 0 で返すので、これは未完)")
             try:
                 with h5py.File(p, "r") as g:
+                    if int(g.attrs.get("shard_complete", 0)) != 1:
+                        return False, f"分片 {sh['file']} に shard_complete=1 が無い"
                     n = g["target_action"].shape[0]
+                    for ds_name in g.keys():
+                        if g[ds_name].shape[0] != n:
+                            return False, f"分片 {sh['file']} の列 {ds_name} 行数 {g[ds_name].shape[0]} != {n}"
             except Exception as exc:
                 return False, f"分片 {sh['file']} が開けない ({type(exc).__name__})"
             if n != sh["rows"]:

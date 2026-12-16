@@ -171,10 +171,11 @@ def waits_of_closed_hands(hands: list[list[str]], melds_list: list[list[list[str
 # ==========================================================================
 # 鳴き可能性の判定 (負例生成に必須)
 # ==========================================================================
-def available_chi_actions(hand_tiles: list[str], discarded: str) -> list[int]:
+def available_chi_actions(hand_tiles: list[str], discarded: str, strict_red: bool = False) -> list[int]:
     """
     上家の打牌に対してチーできるかを判定し、可能なアクション ID を返す。
     赤ドラを使う変種は、対応する 5 の赤を持っている場合に追加される。
+    strict_red=True のときは非赤の 5 が不足する場合に通常チーを入れない。
     """
     tile_id, _ = parse_tile(discarded)
     if tile_id >= 27:  # 字牌はチーできない
@@ -186,6 +187,13 @@ def available_chi_actions(hand_tiles: list[str], discarded: str) -> list[int]:
     def has(n: int) -> bool:
         return 0 <= n <= 8 and counts[suit * 9 + n] > 0
 
+    def has_black(n: int) -> bool:
+        if not (0 <= n <= 8):
+            return False
+        tid = suit * 9 + n
+        red_cnt = 1 if tid in red_ids else 0
+        return counts[tid] - red_cnt > 0
+
     result = []
     # 打たれた牌が面子の「最小」= 自分は上の 2 枚を持つ -> CHI_LEFT
     patterns = [
@@ -195,7 +203,8 @@ def available_chi_actions(hand_tiles: list[str], discarded: str) -> list[int]:
     ]
     for base_action, red_action, (n1, n2) in patterns:
         if has(n1) and has(n2):
-            result.append(base_action)
+            if not strict_red or (has_black(n1) and has_black(n2)):
+                result.append(base_action)
             # 使用する 2 枚のいずれかが赤5なら赤入りの変種も選べる
             used_ids = {suit * 9 + n1, suit * 9 + n2}
             if used_ids & red_ids:
@@ -203,16 +212,21 @@ def available_chi_actions(hand_tiles: list[str], discarded: str) -> list[int]:
     return result
 
 
-def available_pon_kan_actions(hand_tiles: list[str], discarded: str) -> list[int]:
+def available_pon_kan_actions(
+    hand_tiles: list[str], discarded: str, strict_red: bool = False, allow_minkan: bool = True
+) -> list[int]:
     tile_id, _ = parse_tile(discarded)
     counts = tiles_to_counts(hand_tiles)
     red_ids = {parse_tile(t)[0] for t in hand_tiles if parse_tile(t)[1]}
+    red_cnt = 1 if tile_id in red_ids else 0
+    black_cnt = int(counts[tile_id]) - red_cnt
     result = []
     if counts[tile_id] >= 2:
-        result.append(A.PON)
-        if tile_id in red_ids:
+        if not strict_red or black_cnt >= 2:
+            result.append(A.PON)
+        if red_cnt >= 1:
             result.append(A.PON_RED)
-    if counts[tile_id] >= 3:
+    if allow_minkan and counts[tile_id] >= 3:
         result.append(A.MINKAN)
     return result
 
@@ -291,6 +305,7 @@ class MjaiReplayParser:
         self.emit_riichi_negatives = emit_riichi_negatives
         self.call_negative_rate = call_negative_rate
         self.rng = rng or np.random.default_rng(0)
+        self._pending_horas: list[dict] = []
 
     # ---------------- 内部状態 ----------------
     def _reset_kyoku(self, event: dict) -> None:
@@ -316,6 +331,12 @@ class MjaiReplayParser:
         self.kyoku_samples: list[Sample] = []
         self.pending_riichi: int | None = None
         self._placement_by_seat = [0.0] * 4
+        # v2 用状態 (label_version >= 2)
+        self.kan_count = 0
+        self.any_call_or_kan = False
+        self.riichi_paid = [0, 0, 0, 0]
+        self.is_daburu_riichi = [False, False, False, False]
+        self._pending_horas: list[dict] = []
 
     def _game_state(
         self,
@@ -362,7 +383,7 @@ class MjaiReplayParser:
         )
 
     # ---------------- オラクルラベル ----------------
-    def _oracle_labels(self, actor: int):
+    def _oracle_labels(self, actor: int, gs: MahjongGameState | None = None):
         """他家 3 人の 待ち牌 (102) / 聴牌フラグ (3) / 危険度 (102) / 放銃点数 (102)。
 
         【放銃点数を足した理由 2026-08-31 / 第二十九章 第 3 項】
@@ -381,9 +402,14 @@ class MjaiReplayParser:
         tenpai = np.zeros(3, dtype=np.float32)
         danger = np.zeros(102, dtype=np.float32)
         dealin = np.zeros(102, dtype=np.float32)
+        S_all = None
         if self.label_version >= 2:
             opps = [self.players[(actor + rel) % 4] for rel in range(1, 4)]
             waits_v2 = waits_of_closed_hands([p.hand for p in opps], [p.melds for p in opps])
+            if gs is not None and gs.events is not None:
+                from feature_extractor_v2 import pass_sets
+                gen, rpass, sturn = pass_sets(gs)
+                S_all = gen | rpass | sturn
         for rel in range(1, 4):
             target = (actor + rel) % 4
             p = self.players[target]
@@ -395,15 +421,22 @@ class MjaiReplayParser:
             waits[offset : offset + 34] = w
             if w.any():
                 tenpai[rel - 1] = 1.0
-                # 危険度 = 「その牌を打ったら放銃する」= 聴牌かつ待ち牌
-                # 立直者は降りないので危険度をそのまま、非立直者は打点/押し引きの
-                # 不確実性があるため割り引く (単純な事前確率)
-                weight = 1.0 if p.is_riichi else 0.6
-                danger[offset : offset + 34] = w * weight
-                dealin[offset : offset + 34] = dealin_points_34(
+                if self.label_version >= 2 and S_all is not None and bool(((w > 0.5) & S_all[target]).any()):
+                    # 振聴の相手は他家の打牌でロン和了できない
+                    continue
+                is_dr = self.is_daburu_riichi[target] if self.label_version >= 2 else False
+                pts = dealin_points_34(
                     p.hand, p.melds, p.meld_types, w, p.is_riichi,
                     self.bakaze, (target - self.oya) % 4, self.dora_indicators,
+                    is_daburu_riichi=is_dr,
                 )
+                dealin[offset : offset + 34] = pts
+                weight = 1.0 if p.is_riichi else 0.6
+                if self.label_version >= 2:
+                    # 役無し (pts == 0) の牌ではロンできないため危険度から除外する
+                    danger[offset : offset + 34] = np.where(pts > 0, w * weight, 0.0)
+                else:
+                    danger[offset : offset + 34] = w * weight
         return waits, tenpai, danger, dealin
 
     # ---------------- サンプル生成 ----------------
@@ -423,12 +456,16 @@ class MjaiReplayParser:
         gs = self._game_state(
             seat, decision_type, last_tile, last_actor, drawn_tile, hand_override
         )
-        feats = self.extractor.extract(gs)
-        waits, tenpai, danger, dealin = self._oracle_labels(seat)
+        if self.label_version >= 2:
+            feats = self.extractor.extract(gs, return_model_input=False)
+            waits, tenpai, danger, dealin = self._oracle_labels(seat, gs=gs)
+        else:
+            feats = self.extractor.extract(gs)
+            waits, tenpai, danger, dealin = self._oracle_labels(seat)
         self.kyoku_samples.append(
             Sample(
                 # v2 の抽出器は量子化済みの (130, 34) uint8 も返す。保存にはそちらを使う (浮動小数の写しを持たない)
-                state_2d=feats.get("state_u8", feats["state_2d"]),
+                state_2d=feats["state_u8"] if "state_u8" in feats else feats["state_2d"],
                 cond_vec=feats["cond_vec"],
                 seq_hist=feats["seq_hist"],
                 action=action,
@@ -451,6 +488,38 @@ class MjaiReplayParser:
             return 0.0
         entry = self.skill_index.get(self.player_names[seat])
         return float(entry[0]) if entry else 0.0
+
+    def _self_turn_extra_mask(self, seat: int, mask: np.ndarray) -> None:
+        """v2 用: 自手番で合法な ANKAN / KAKAN / KYUSHUKYUHAI を合法手マスクに載せる (負例生成)。"""
+        if self.label_version < 2:
+            return
+        p = self.players[seat]
+        if self.last_drawn[seat] is None:
+            return  # 鳴き直後の手番では暗槓・加槓・九種九牌はできない
+        hc = tiles_to_counts(p.hand)
+        if WALL_TILES - self.tsumo_count >= 1 and self.kan_count < 4:
+            if not p.is_riichi:
+                if any(mt == "pon" and hc[parse_tile(m[0])[0]] >= 1
+                       for m, mt in zip(p.melds, p.meld_types)):
+                    mask[A.KAKAN] = 1.0
+                if (hc == 4).any():
+                    mask[A.ANKAN] = 1.0
+            else:
+                dt = parse_tile(self.last_drawn[seat])[0]
+                if hc[dt] == 4:
+                    # 立直後の暗槓は「ツモ牌でしかできず、待ちが変わらない」場合のみ合法
+                    h_before = [t for t in p.hand]
+                    h_before.remove(self.last_drawn[seat])
+                    t_base = self.last_drawn[seat].rstrip("r")
+                    h_after = [t for t in p.hand if parse_tile(t)[0] != dt]
+                    wb = waits_of_closed_hands([h_before], [p.melds])[0]
+                    wa = waits_of_closed_hands([h_after], [p.melds + [[t_base] * 4]])[0]
+                    if wb.any() and np.array_equal(wb, wa):
+                        mask[A.ANKAN] = 1.0
+        if not self.any_call_or_kan and len(p.discards) == 0:
+            from shanten_fast import TERMINAL_AND_HONOR
+            if int((hc[TERMINAL_AND_HONOR] > 0).sum()) >= 9:
+                mask[A.KYUSHUKYUHAI] = 1.0
 
     def _discard_legal_mask(self, seat: int) -> np.ndarray:
         """手牌から打てる牌の集合。立直後はツモ切りのみ。"""
@@ -493,6 +562,8 @@ class MjaiReplayParser:
         tile_id, is_red = parse_tile(tile)
         action = A.RED_DISCARD_OF_TILE[tile_id] if is_red else tile_id
         mask = self._discard_legal_mask(actor)
+        if self.label_version >= 2:
+            self._self_turn_extra_mask(actor, mask)
         if mask[action] == 0.0:
             raise ReplayFormatError(
                 f"打牌 {tile!r} が手牌に存在しません (actor={actor}, hand={p.hand})"
@@ -518,15 +589,26 @@ class MjaiReplayParser:
         self.last_kakan = None
         self.last_drawn[actor] = None
         if self.pending_riichi == actor:
+            if self.label_version >= 2 and not self.any_call_or_kan and len(p.discards) == 1:
+                self.is_daburu_riichi[actor] = True
             p.is_riichi = True
             p.riichi_turn = len(p.discards) - 1
-            p.score -= RIICHI_STICK
-            self.kyotaku += 1
+            if self.label_version < 2:
+                p.score -= RIICHI_STICK
+                self.kyotaku += 1
             self.pending_riichi = None
 
     def _could_declare_riichi(self, actor: int) -> bool:
-        """門前・未立直・1000 点以上・ツモ後 14 枚で聴牌していれば立直可能"""
+        """門前・未立直・1000 点以上・ツモ後 14 枚相当で聴牌していれば立直可能"""
         p = self.players[actor]
+        if self.label_version >= 2:
+            if any(t != "ankan" for t in p.meld_types) or p.is_riichi or p.score < RIICHI_STICK:
+                return False
+            if self.last_drawn[actor] is None or WALL_TILES - self.tsumo_count < 4:
+                return False
+            from shanten_fast import shanten as _shanten_fast
+            hc = tiles_to_counts(p.hand)
+            return _shanten_fast(hc, use_chiitoitsu=len(p.hand) >= 13, use_kokushi=len(p.hand) >= 13) <= 0
         if p.melds or p.is_riichi or p.score < RIICHI_STICK:
             return False
         if self.last_drawn[actor] is None:
@@ -539,16 +621,24 @@ class MjaiReplayParser:
         return shanten == 0
 
     def _emit_call_decisions(self, discarder: int, tile: str, called_by: int | None,
-                             called_action: int | None) -> None:
+                             called_action: int | None, ron_winners: set[int] | None = None) -> None:
         """打牌に対する他家の鳴き応答サンプル (正例 + 負例) を生成する"""
+        if self.label_version >= 2 and WALL_TILES - self.tsumo_count <= 0:
+            return  # 河底牌は鳴けない
+        strict_red = self.label_version >= 2
+        allow_minkan = (self.kan_count < 4) if self.label_version >= 2 else True
         for rel in range(1, 4):
             responder = (discarder + rel) % 4
+            if ron_winners and responder in ron_winners:
+                continue  # ロンした本人に矛盾した PASS_RESPONSE を作らない
             p = self.players[responder]
             if p.is_riichi:
                 continue  # 立直後は鳴けない
-            available = available_pon_kan_actions(p.hand, tile)
+            available = available_pon_kan_actions(
+                p.hand, tile, strict_red=strict_red, allow_minkan=allow_minkan
+            )
             if rel == 1:  # 下家のみチー可能
-                available += available_chi_actions(p.hand, tile)
+                available += available_chi_actions(p.hand, tile, strict_red=strict_red)
             if not available:
                 continue
 
@@ -611,17 +701,17 @@ class MjaiReplayParser:
         # 暗槓・加槓は自分の手番で行う「自己アクション」なのでサンプルを別途生成する
         if kind in ("ankan", "kakan"):
             mask = self._discard_legal_mask(actor)
+            if self.label_version >= 2:
+                self._self_turn_extra_mask(actor, mask)
             mask[action] = 1.0
             self._emit(actor, action, mask, DECISION_DISCARD, drawn_tile=self.last_drawn[actor])
 
-        for tile in consumed:
-            if tile in p.hand:
-                p.hand.remove(tile)
-            elif kind != "kakan":
-                raise ReplayFormatError(f"{kind} の consumed {tile!r} が手牌にありません")
+        self.any_call_or_kan = True
+        if kind in ("daiminkan", "ankan", "kakan"):
+            self.kan_count += 1
 
         if kind == "kakan":
-            # 既存のポン面子に 1 枚追加する
+            # 既存のポン面子に 1 枚追加する (MJAI の consumed は既に晒した 3 枚なので手牌から引かない)
             target_id = parse_tile(taken)[0]
             for idx, meld in enumerate(p.melds):
                 if p.meld_types[idx] == "pon" and parse_tile(meld[0])[0] == target_id:
@@ -634,7 +724,14 @@ class MjaiReplayParser:
                 p.meld_taken.append(None)
             if taken in p.hand:
                 p.hand.remove(taken)
+            elif self.label_version >= 2:
+                raise ReplayFormatError(f"kakan の牌 {taken!r} が手牌にありません")
         else:
+            for tile in consumed:
+                if tile in p.hand:
+                    p.hand.remove(tile)
+                else:
+                    raise ReplayFormatError(f"{kind} の consumed {tile!r} が手牌にありません")
             p.melds.append([*consumed, taken] if taken else list(consumed))
             p.meld_types.append(meld_type)
             p.meld_taken.append(taken if kind in ("chi", "pon", "daiminkan") else None)
@@ -651,7 +748,52 @@ class MjaiReplayParser:
                     f"{kind} の被鳴牌 {taken!r} が打者 {src} の最後の捨て牌と一致しません")
         ev_tile = consumed[0] if kind == "ankan" else taken
         self.events.append(("call", actor, ev_tile, meld_type))
-        self.last_kakan = (actor, taken) if kind == "kakan" else None
+        if self.label_version >= 2 and kind in ("kakan", "ankan"):
+            self.last_kakan = (actor, ev_tile)
+        else:
+            self.last_kakan = (actor, taken) if kind == "kakan" else None
+
+    @staticmethod
+    def _peek_responses(events: list[dict], idx: int) -> tuple[dict | None, set[int]]:
+        """打牌直後の reach_accepted / dora を飛ばし、鳴きイベントとロン和了者集合を拾う。"""
+        j = idx + 1
+        while j < len(events) and events[j].get("type") in ("reach_accepted", "dora"):
+            j += 1
+        call_ev = None
+        ron_winners: set[int] = set()
+        if j < len(events):
+            nxt = events[j]
+            nt = nxt.get("type")
+            if nt in ("chi", "pon", "daiminkan"):
+                call_ev = nxt
+            elif nt == "hora":
+                while j < len(events) and events[j].get("type") == "hora":
+                    h = events[j]
+                    if h.get("target") != h.get("actor"):
+                        ron_winners.add(int(h["actor"]))
+                    j += 1
+        return call_ev, ron_winners
+
+    def _flush_pending_horas(self, samples: list[Sample]) -> None:
+        """溜まった連続 hora (ダブロン・トリロン含む) をまとめて精算する。"""
+        if not self._pending_horas:
+            return
+        sum_deltas = [0, 0, 0, 0]
+        winners: set[int] = set()
+        losers: set[int] = set()
+        for h in self._pending_horas:
+            actor = int(h["actor"])
+            target = h.get("target", actor)
+            winners.add(actor)
+            if target is not None and target != actor:
+                losers.add(int(target))
+            deltas = h.get("deltas", [0, 0, 0, 0])
+            if len(deltas) != 4:
+                raise ReplayFormatError(f"deltas の長さが 4 ではありません: {deltas}")
+            for i in range(4):
+                sum_deltas[i] += int(deltas[i])
+        samples.extend(self._settle_multi(sum_deltas, winners=winners, losers=losers))
+        self._pending_horas.clear()
 
     # ---------------- メインループ ----------------
     def parse_file(self, file_path: str) -> list[Sample]:
@@ -667,20 +809,26 @@ class MjaiReplayParser:
         samples: list[Sample] = []
         self.kyoku_counter = -1
         self.is_all_last = False
+        self._pending_horas = []
         started = False
 
         for idx, event in enumerate(events):
             etype = event.get("type")
+
+            if self.label_version >= 2 and etype != "hora":
+                self._flush_pending_horas(samples)
 
             if etype == "start_game":
                 self.player_names = list(event.get("names") or [])
 
             if etype == "start_kyoku":
                 self.kyoku_counter += 1
-                self.is_all_last = (
-                    self.WIND_MAP.get(event.get("bakaze", "E"), 0) == final_bakaze
-                    and event.get("kyoku", 1) == 4
-                )
+                wb = self.WIND_MAP.get(event.get("bakaze", "E"), 0)
+                if self.label_version >= 2:
+                    # 未来の局を見ない因果的な All-Last 判定 (南4 と 西入以降の延長戦)
+                    self.is_all_last = (wb == 1 and event.get("kyoku", 1) == 4) or (wb >= 2)
+                else:
+                    self.is_all_last = (wb == final_bakaze and event.get("kyoku", 1) == 4)
                 self._reset_kyoku(event)
                 started = True
 
@@ -702,27 +850,30 @@ class MjaiReplayParser:
 
             elif etype == "dahai":
                 self._handle_dahai(event)
-                # 直後のイベントが鳴きなら、その打牌に対する応答である
-                nxt = events[idx + 1] if idx + 1 < len(events) else {}
+                if self.label_version >= 2:
+                    nxt_call, ron_winners = self._peek_responses(events, idx)
+                else:
+                    nxt = events[idx + 1] if idx + 1 < len(events) else {}
+                    nxt_call = nxt if nxt.get("type") in ("chi", "pon", "daiminkan") else None
+                    ron_winners = set()
                 called_by, called_action = None, None
-                if nxt.get("type") in ("chi", "pon", "daiminkan"):
-                    called_by = nxt["actor"]
-                    if nxt["type"] == "chi":
+                if nxt_call is not None:
+                    called_by = nxt_call["actor"]
+                    if nxt_call["type"] == "chi":
                         called_action = self._classify_chi(
-                            called_by, nxt.get("pai", ""), list(nxt.get("consumed", []))
+                            called_by, nxt_call.get("pai", ""), list(nxt_call.get("consumed", []))
                         )
-                    elif nxt["type"] == "pon":
+                    elif nxt_call["type"] == "pon":
                         called_action = (
                             A.PON_RED
-                            if any(parse_tile(t)[1] for t in nxt.get("consumed", []))
+                            if any(parse_tile(t)[1] for t in nxt_call.get("consumed", []))
                             else A.PON
                         )
                     else:
                         called_action = A.MINKAN
-                elif nxt.get("type") == "hora" and nxt.get("target") != nxt.get("actor"):
-                    # ロン: 応答サンプルは (d) で別途生成するのでここでは鳴きのみ扱う
-                    pass
-                self._emit_call_decisions(event["actor"], event["pai"], called_by, called_action)
+                self._emit_call_decisions(
+                    event["actor"], event["pai"], called_by, called_action, ron_winners=ron_winners
+                )
 
             elif etype in ("chi", "pon", "daiminkan", "ankan", "kakan"):
                 self._handle_call(event)
@@ -731,7 +882,11 @@ class MjaiReplayParser:
                 self.pending_riichi = event["actor"]
 
             elif etype == "reach_accepted":
-                pass
+                if self.label_version >= 2:
+                    ra = event["actor"]
+                    self.players[ra].score -= RIICHI_STICK
+                    self.kyotaku += 1
+                    self.riichi_paid[ra] += RIICHI_STICK
 
             elif etype == "hora":
                 actor = event["actor"]
@@ -743,6 +898,8 @@ class MjaiReplayParser:
                     for tile in self.players[actor].hand:
                         tile_id, is_red = parse_tile(tile)
                         mask[A.RED_DISCARD_OF_TILE[tile_id] if is_red else tile_id] = 1.0
+                    if self.label_version >= 2:
+                        self._self_turn_extra_mask(actor, mask)
                     self._emit(
                         actor, A.TSUMO, mask, DECISION_DISCARD,
                         drawn_tile=self.last_drawn[actor],
@@ -758,6 +915,17 @@ class MjaiReplayParser:
                         winning_tile = self.discard_events[-1][1] if self.discard_events else None
                     mask[A.RON] = 1.0
                     mask[A.PASS_RESPONSE] = 1.0
+                    if self.label_version >= 2 and winning_tile and self.last_kakan is None:
+                        # pymahjong と同じく、ロン時に同巡で鳴ける手 (非立直・残牌あり) も合法手に含める
+                        rp = self.players[actor]
+                        if not rp.is_riichi and WALL_TILES - self.tsumo_count > 0:
+                            for a in available_pon_kan_actions(
+                                rp.hand, winning_tile, strict_red=True, allow_minkan=(self.kan_count < 4)
+                            ):
+                                mask[a] = 1.0
+                            if (actor - target) % 4 == 1:
+                                for a in available_chi_actions(rp.hand, winning_tile, strict_red=True):
+                                    mask[a] = 1.0
                     hand_with_win = list(self.players[actor].hand)
                     # v2: 環境と同じく 13 枚のまま (和了牌は対象牌の通道で見える)
                     if winning_tile and self.label_version < 2:
@@ -767,17 +935,22 @@ class MjaiReplayParser:
                         last_tile=winning_tile, last_actor=target,
                         hand_override=hand_with_win,
                     )
-                # ロンなら target が放銃者、ツモなら放銃者はいない
-                _t = event.get("target")
-                samples.extend(self._settle(
-                    event.get("deltas", [0, 0, 0, 0]),
-                    winner=actor,
-                    loser=(_t if _t is not None and _t != actor else None),
-                ))
+                if self.label_version >= 2:
+                    self._pending_horas.append(event)
+                else:
+                    # ロンなら target が放銃者、ツモなら放銃者はいない
+                    _t = event.get("target")
+                    samples.extend(self._settle(
+                        event.get("deltas", [0, 0, 0, 0]),
+                        winner=actor,
+                        loser=(_t if _t is not None and _t != actor else None),
+                    ))
 
             elif etype == "ryukyoku":
                 samples.extend(self._settle(event.get("deltas", [0, 0, 0, 0])))
 
+        if self.label_version >= 2:
+            self._flush_pending_horas(samples)
         self._assign_final_placement(samples)
         return samples
 
@@ -802,6 +975,30 @@ class MjaiReplayParser:
         for sample in samples:
             sample.score_final = self._placement_by_seat[sample.actor]
 
+    def _settle_multi(self, deltas: list[int], winners: set[int] | None = None,
+                      losers: set[int] | None = None) -> list[Sample]:
+        """v2 局終了: ダブロン・トリロン・立直棒を含めた精算をサンプルに書き込む。"""
+        if len(deltas) != 4:
+            raise ReplayFormatError(f"deltas の長さが 4 ではありません: {deltas}")
+        winners = winners or set()
+        losers = losers or set()
+        for s in self.kyoku_samples:
+            paid = self.riichi_paid[s.actor] if self.label_version >= 2 else 0
+            s.score_hand = float(int(deltas[s.actor]) - paid) / 10000.0
+            if not winners:
+                s.kyoku_outcome = 3
+            elif s.actor in winners:
+                s.kyoku_outcome = 0
+            elif s.actor in losers:
+                s.kyoku_outcome = 1
+            else:
+                s.kyoku_outcome = 2
+        for i, p in enumerate(self.players):
+            p.score += int(deltas[i])
+        out = self.kyoku_samples
+        self.kyoku_samples = []
+        return out
+
     def _settle(self, deltas: list[int], winner: int | None = None,
                 loser: int | None = None) -> list[Sample]:
         """局終了: 実際の点数変動と **局の結末** をサンプルに書き込んで確定させる。
@@ -813,23 +1010,9 @@ class MjaiReplayParser:
         自分の手の進みから十分予測できる量で、しかも押し引きに直接効く。
         0 = 自分の和了 / 1 = 自分の放銃 / 2 = 他家の和了 (自分は無関係) / 3 = 流局
         """
-        if len(deltas) != 4:
-            raise ReplayFormatError(f"deltas の長さが 4 ではありません: {deltas}")
-        for s in self.kyoku_samples:
-            s.score_hand = float(deltas[s.actor]) / 10000.0
-            if winner is None:
-                s.kyoku_outcome = 3                       # 流局
-            elif s.actor == winner:
-                s.kyoku_outcome = 0                       # 自分の和了
-            elif loser is not None and s.actor == loser:
-                s.kyoku_outcome = 1                       # 自分の放銃
-            else:
-                s.kyoku_outcome = 2                       # 他家の和了
-        for i, p in enumerate(self.players):
-            p.score += int(deltas[i])
-        out = self.kyoku_samples
-        self.kyoku_samples = []
-        return out
+        winners = {winner} if winner is not None else set()
+        losers = {loser} if loser is not None else set()
+        return self._settle_multi(deltas, winners=winners, losers=losers)
 
 
 __all__ = [

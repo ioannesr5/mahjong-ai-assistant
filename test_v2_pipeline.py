@@ -148,7 +148,7 @@ def test_h5_roundtrip_and_dataset(tmp_path):
     assert feature_version_of(cfg) == "v2" and cfg["num_blocks"] == 2
 
     with h5py.File(path, "r") as fh:
-        assert int(fh.attrs["schema_version"]) == 6 and len(eval(fh.attrs["channel_names"])) == 130
+        assert int(fh.attrs["schema_version"]) in (6, 7) and len(eval(fh.attrs["channel_names"])) == 130
 
 
 def test_dataset_rejects_mismatched_channel_scale(tmp_path):

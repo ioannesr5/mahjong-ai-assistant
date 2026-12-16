@@ -34,7 +34,7 @@ import os
 import re
 import sys
 
-PAUSE = "[Pause]"
+PAUSE = "*** [Pause]"
 EARLY = "早期終了:"
 MAXST = "打ち切り: max-steps"
 

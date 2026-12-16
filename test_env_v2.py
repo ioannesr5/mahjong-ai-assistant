@@ -50,7 +50,7 @@ def check_events(w, viol, stats):
         n_kakan = sum(1 for f in fu if meld_kind(f) == "kakan")
         if nd != len(river):
             viol.append(f"席 {s} 打牌事件 {nd} != 河 {len(river)}")
-        if nr != sum(1 for it in river if it.riichi):
+        if nr != (1 if any(it.riichi for it in river) else 0):
             viol.append(f"席 {s} 立直事件 {nr} != 河の宣言印")
         if nc != len(fu) + n_kakan:
             viol.append(f"席 {s} 鳴き事件 {nc} != 副露 {len(fu)} + 加槓 {n_kakan}")

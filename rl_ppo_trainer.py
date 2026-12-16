@@ -287,14 +287,21 @@ def load_policy_state(path):
     """
     payload = torch.load(path, map_location="cpu", weights_only=False)
     state = extract_model_state(payload)
-    actions_dim = state["policy_out.weight"].shape[0]
-    if actions_dim != A.N_ACTIONS:
-        raise SystemExit(
-            f"{path} のアクション次元は {actions_dim} で、現行の {A.N_ACTIONS} と一致しません。\n"
-            "これは旧データセット (字牌が全て 1m として解析され、立直/和了/パスの\n"
-            "サンプルが 1 件も無い) で学習された重みです。\n"
-            "data_builder.py でデータを作り直し、supervised_trainer.py で学習し直してください。"
-        )
+    if "policy_out.weight" in state:
+        actions_dim = state["policy_out.weight"].shape[0]
+        if actions_dim != A.N_ACTIONS:
+            raise SystemExit(
+                f"{path} のアクション次元は {actions_dim} で、現行の {A.N_ACTIONS} と一致しません。\n"
+                "これは旧データセット (字牌が全て 1m として解析され、立直/和了/パスの\n"
+                "サンプルが 1 件も無い) で学習された重みです。\n"
+                "data_builder.py でデータを作り直し、supervised_trainer.py で学習し直してください。"
+            )
+    elif "policy_other.weight" in state:
+        other_dim = state["policy_other.weight"].shape[0]
+        if other_dim != A.N_ACTIONS - 37:
+            raise SystemExit(f"{path} の policy_other 次元が {other_dim} で想定と一致しません")
+    else:
+        raise SystemExit(f"{path} に policy_out.weight / policy_other.weight がありません")
     return payload, state
 
 
@@ -371,29 +378,17 @@ class PolicyInferenceWrapper(nn.Module):
                 g = torch.sigmoid(tenpai.float()).max(dim=1, keepdim=True)[0]
                 lam = lam * g.to(p_out.dtype)
             elif self.gate == "value":
-                # 【双方向 2026-08-27】一方向の lambda は「降りる」しかできない。
-                # danger 補正を 3 通りの強さで測ったところ順位は単調に悪化した
-                # (2.4709 -> 2.52 -> 2.5267 -> 2.65)。放銃率は 15.66% -> 9.14% まで
-                # 下がるのに負ける。麻雀は零和なので、降りているあいだにも
-                # 他家は和了る。守って浮いた点は、攻めずに失う点を埋められない。
-                #
-                # つまり SL の攻守の釣り合いは既に局所最適の近くにあり、
-                # どちら向きであれ一律にずらせば悪くなる。勝つには
-                # **局面によって釣り合いを変える** しかない。
-                #
-                # V(s) は順位点との相関が 0.554 で「今の情勢」を映す。
-                #   V 高い (リードしている) -> lambda 正 -> 締める
-                #   V 低い (負けている)     -> lambda 負 -> 押す
-                # tanh で押し引きの強さを [-1, 1] に収める。
-                lam = lam * torch.tanh(v_head.float().reshape(-1, 1)).to(p_out.dtype)
+                # 4 way 順位分布 (v4/v2) のときは期待順位点 (B, 1) に直してから tanh する
+                v_scalar = self.model.expected_placement(v_head)
+                lam = lam * torch.tanh(v_scalar.float().reshape(-1, 1)).to(p_out.dtype)
             elif self.gate == "turn":
-                # cond_vec[14] = tiles_left/70。局が進むほど 1 に近づく進行度を作り、
-                # それに比例して補正を強める。序盤は実質 0 になる。
-                prog = (1.0 - cond_vec[:, 14:15].float()).clamp(0.0, 1.0)
+                # 残り牌 / 70: v1 は cond_vec[14]、v2 (66 次元) は cond_vec[10]
+                tl_idx = 10 if cond_vec.shape[1] == 66 else 14
+                prog = (1.0 - cond_vec[:, tl_idx : tl_idx + 1].float()).clamp(0.0, 1.0)
                 lam = lam * prog.to(p_out.dtype)
             elif self.gate == "turn_hard":
-                # 閾値を越えてから一気に掛ける。turn (比例) との差を見るため。
-                prog = (1.0 - cond_vec[:, 14:15].float())
+                tl_idx = 10 if cond_vec.shape[1] == 66 else 14
+                prog = (1.0 - cond_vec[:, tl_idx : tl_idx + 1].float())
                 lam = lam * (prog > self.gate_threshold).to(p_out.dtype)
             # 【赤 5 の抜けを直す 2026-08-28】34..36 は DISCARD_RED_5M/5P/5S で、
             # 牌としては 5m/5p/5s (index 4/13/22)。ここを 0 で埋めていたため
@@ -446,31 +441,29 @@ def _degrade_waits(w, rng):
     return out
 
 
-def _true_danger34(env, shanten_calc):
-    '''他家 3 人の手牌から、牌ごとの真の危険度 (34) を作る。
-
-    定義は mjai_parser._oracle_labels と同一:
-      危険度 = 待ち牌 x (立直 1.0 / 非立直 0.6) を 3 家ぶん合計。
-    danger 頭が学習しているラベルそのものなので、これが「その頭の上界」になる。
-
-    【なぜ get_obs を使わないか】pymahjong の get_obs は手番の家しか許さない
-    (ValueError を投げる)。他家の手牌は Table から直に読む。
-    '''
-    from mjai_parser import waits_of_hand
+def _true_danger34(env, shanten_calc, p0_seat: int = 0):
+    '''他家 3 人の手牌から、牌ごとの真の危険度 (34) を作る。'''
+    from mjai_parser import waits_of_closed_hands, waits_of_hand
 
     d = np.zeros(34, dtype=np.float32)
     players = env.env.t.players
+    if getattr(env, "use_v2", False):
+        hands, melds, is_r = [], [], []
+        for rel in (1, 2, 3):
+            seat = (p0_seat + rel) % 4
+            hands.append([_tile_to_mjai(x) for x in players[seat].hand])
+            melds.append([[_tile_to_mjai(x) for x in f.tiles] for f in players[seat].get_fuuros()])
+            is_r.append(bool(players[seat].riichi))
+        ws = waits_of_closed_hands(hands, melds)
+        for w, r in zip(ws, is_r):
+            if w.any():
+                d += w * (1.0 if r else 0.6)
+        return d
+
     for rel in (1, 2, 3):
-        seat = rel % 4
+        seat = (p0_seat + rel) % 4
         hand = [_tile_to_mjai(x) for x in players[seat].hand]
         melds = [list(m) for m in env.seats[seat].melds]
-        # 【13 枚前提が崩れる瞬間がある 2026-08-29】
-        # 搶槓 (加槓) の応答窓など、槓宣言者が替わり牌を持って一時的に
-        # 14 枚になっている局面がある。waits_of_hand は 13 枚相当を前提に
-        # 1 枚足して聴牌判定するので 15 枚になり ValueError で落ちる。
-        # 実測で 60 半荘 / 64,461 回の呼び出しでは再現しなかったほど稀だが、
-        # 稀な例外が worker を殺し、親を result_queue.get() で 4 時間止めた。
-        # ここは上界の測定なので、その席を 1 回飛ばす誤差は無視できる。
         n = len(hand) + sum(min(len(m), 3) for m in melds)
         if n != 13:
             continue
@@ -782,7 +775,7 @@ def async_environment_worker(
     worker_id, request_queue, response_pipe, trajectory_queue, steps_to_collect, shared_phase,
     reward_config=None,
 ):
-    env = MultiAgentMahjongEnvWrapper()
+    env = MultiAgentMahjongEnvWrapper(track_shanten=True)
     reward_config = reward_config or RewardConfig()
     decomposition = RewardDecomposition()
     grp = GRPEvaluator(GRP_WEIGHTS_PATH) if reward_config.mode == "grp" else None

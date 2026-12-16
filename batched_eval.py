@@ -58,7 +58,7 @@ import torch
 
 import actions as A
 from mahjong_env import MultiAgentMahjongEnvWrapper
-from models import SmartMahjongMultiTaskNet
+from models import build_model_from_config, feature_version_of, infer_arch_config
 from reward import rank_of
 from rl_ppo_trainer import (PolicyInferenceWrapper, _true_danger34,
                             infer_net_config, load_policy_state)
@@ -74,20 +74,35 @@ class Slot:
     """
 
     def __init__(self, slot_id: int, n_games: int, seed_base: int | None,
-                 idx_offset: int = 0, seat_features=("v1", "v1", "v1", "v1")):
+                 idx_offset: int = 0, seat_features=("v1", "v1", "v1", "v1"),
+                 strict_rules: bool = False, rotate_seats: bool = False,
+                 fa: str = "v1", fb: str = "v1"):
         self.slot_id = slot_id
         self.n_games = n_games
         self.seed_base = seed_base
         self.idx_offset = int(idx_offset)
-        # 席 0 は A の重み、席 1-3 は B の重みの特徴量の版で局面を作る
-        self.env = MultiAgentMahjongEnvWrapper(seat_features=tuple(seat_features))
+        self.rotate_seats = bool(rotate_seats)
+        self.fa = fa
+        self.fb = fb
         self.done_games = 0
         self.rows = []           # (seed, rank, net)
         self.win = 0
         self.deal_in = 0
         self.kyoku = 0
         self.cur_seed = self.seed_for(0)
+        self.p0_seat = self._p0_for(self.cur_seed)
+        sf = tuple(fa if i == self.p0_seat else fb for i in range(4)) if rotate_seats else tuple(seat_features)
+        self.env = MultiAgentMahjongEnvWrapper(
+            seat_features=sf,
+            strict_rules=strict_rules,
+            defer_v2_extract=("v2" in sf),
+        )
         self.state, self.mask, self.player = self.env.reset_hanchan(seed=self.cur_seed)
+
+    def _p0_for(self, sd) -> int:
+        if not self.rotate_seats or sd is None:
+            return 0
+        return int(sd) % 4
 
     def seed_for(self, idx: int):
         if self.seed_base is None:
@@ -101,44 +116,54 @@ class Slot:
 
     def step(self, action: int):
         nxt, nmask, _r, done, nplayer, info = self.env.step(action)
-        if info["p0_win"]:
-            self.win += 1
-        if info["p0_deal_in"]:
-            self.deal_in += 1
+        if self.p0_seat == 0:
+            if info["p0_win"]:
+                self.win += 1
+            if info["p0_deal_in"]:
+                self.deal_in += 1
         if info["hand_done"]:
             self.kyoku += 1
         if done:
-            score = self.env.scores[0]
-            rank = rank_of(self.env.scores, seat=0) + 1
+            score = self.env.scores[self.p0_seat]
+            rank = rank_of(self.env.scores, seat=self.p0_seat) + 1
             self.rows.append((self.cur_seed, rank, int(score - 25000)))
             self.done_games += 1
             if self.active:
                 self.cur_seed = self.seed_for(self.done_games)
+                self.p0_seat = self._p0_for(self.cur_seed)
+                if self.rotate_seats:
+                    sf = tuple(self.fa if i == self.p0_seat else self.fb for i in range(4))
+                    self.env.seat_features = sf
+                    self.env.all_v2 = all(v == "v2" for v in sf)
+                    self.env.defer_v2_extract = ("v2" in sf)
                 nxt, nmask, nplayer = self.env.reset_hanchan(seed=self.cur_seed)
         self.state, self.mask, self.player = nxt, nmask, nplayer
 
 
 def _stack(slots, device):
-    s2d = torch.from_numpy(
-        np.stack([s.state["state_2d"] for s in slots]).astype(np.float32)).to(device)
-    cv = torch.from_numpy(
-        np.stack([s.state["cond_vec"] for s in slots]).astype(np.float32)).to(device)
-    sq = torch.from_numpy(
-        np.stack([s.state["seq_hist"] for s in slots]).astype(np.int64)).to(device)
+    if "_gs_v2" in slots[0].state:
+        from feature_extractor_v2 import extract_batch_v2
+        s2d_np, cv_np, sq_np = extract_batch_v2([s.state["_gs_v2"] for s in slots])
+        s2d = torch.from_numpy(s2d_np).to(device)
+        cv = torch.from_numpy(cv_np).to(device)
+        sq = torch.from_numpy(sq_np).to(device)
+    else:
+        s2d = torch.from_numpy(
+            np.stack([s.state["state_2d"] for s in slots]).astype(np.float32)).to(device)
+        cv = torch.from_numpy(
+            np.stack([s.state["cond_vec"] for s in slots]).astype(np.float32)).to(device)
+        sq = torch.from_numpy(
+            np.stack([s.state["seq_hist"] for s in slots]).astype(np.int64)).to(device)
     mk = torch.from_numpy(
         np.stack([s.mask for s in slots]).astype(np.float32)).to(device)
     return s2d, cv, sq, mk
 
 
 def _oracle_corr(grp, shanten_calc, p_out):
-    """群の各局について真の危険度 (54 次元) を作る。
-
-    旧経路と同じ詰め方: 0..33 は牌ごとの危険度、34..36 (赤 5 の打牌) は
-    5m/5p/5s (4/13/22) の危険度を写す、残りは 0。
-    """
+    """群の各局について真の危険度 (54 次元) を作る。"""
     corr = np.zeros((len(grp), p_out.shape[1]), dtype=np.float32)
     for i, s in enumerate(grp):
-        d = _true_danger34(s.env, shanten_calc)
+        d = _true_danger34(s.env, shanten_calc, p0_seat=s.p0_seat)
         corr[i, :34] = d
         corr[i, 34], corr[i, 35], corr[i, 36] = d[4], d[13], d[22]
     return torch.from_numpy(corr).to(device=p_out.device, dtype=p_out.dtype)
@@ -148,39 +173,37 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
                      seed_base, dump_path=None, danger_lambda=0.0, gate="none",
                      riichi_bias=0.0, call_bias=0.0, gate_threshold=0.5,
                      progress_every=200, slot_offset=0, idx_offset=0,
-                     oracle_danger_lambda=0.0):
+                     oracle_danger_lambda=0.0, strict_rules=False, rotate_seats=False):
     if os.environ.get("SUIT_SYMMETRIZE", "") == "1":
         raise SystemExit("★ SUIT_SYMMETRIZE はこの経路で未対応。黙って無視しない")
     if float(os.environ.get("ORACLE_DEGRADE_KEEP", "1.0")) < 1.0:
         raise SystemExit("★ ORACLE_DEGRADE_KEEP はこの経路で未対応")
+    if int(os.environ.get("DANGER_SHARPEN_K", "0")) != 0:
+        raise SystemExit("★ DANGER_SHARPEN_K はこの経路で未対応。黙って無視しない")
 
     per_slot = total_hanchan // n_slots
     if per_slot * n_slots != total_hanchan:
         raise SystemExit(f"★ {total_hanchan} は slot 数 {n_slots} で割り切れない。"
                          "種の集合がずれるので拒む")
 
-    # 【idx_offset が slot の枠を跨いではいけない 2026-09-10】
-    # 種 = base + slot_id*1e6 + idx_offset + idx。idx_offset + per_slot が
-    # 1e6 を超えると、この slot の後ろのほうの種が **次の slot の先頭と重なる**。
-    # 重なった種は「別の対局のはずが同じ牌山」になり、対応のある検定の
-    # 前提 (種の集合が両腕で同一かつ重複なし) が静かに崩れる。
     if idx_offset < 0:
         raise SystemExit(f"★ idx_offset={idx_offset} が負")
     if idx_offset + per_slot > 1_000_000:
         raise SystemExit(
             f"★ idx_offset={idx_offset} + 1 slot あたり {per_slot} が 1e6 を超える。"
             "次の slot_id の種域に食い込むので拒む")
+    if seed_base is not None:
+        top = int(seed_base) + (slot_offset + n_slots - 1) * 1_000_000 + idx_offset + per_slot
+        if top >= 2**31 - 1:
+            raise SystemExit(f"★ 種の上限 {top} が 2^31-1 を超える")
 
     sa = load_policy_state(ckpt_a)[1]
     sb = load_policy_state(ckpt_b)[1]
-    # 【特徴量 v2 2026-09-17】入力の形まで重みから読み、席ごとの特徴量の版を環境に渡す
-    # (v1 の重みなら構成は従来と同じ: 256 通道 / 18 塊 / infer_net_config の頭)
-    from models import feature_version_of, infer_arch_config
     arch_a, arch_b = infer_arch_config(sa), infer_arch_config(sb)
     fa, fb = feature_version_of(arch_a), feature_version_of(arch_b)
     ca, cb = infer_net_config(sa), infer_net_config(sb)
-    ma = SmartMahjongMultiTaskNet(**arch_a).to(device)
-    mb = SmartMahjongMultiTaskNet(**arch_b).to(device)
+    ma = build_model_from_config(arch_a).to(device)
+    mb = build_model_from_config(arch_b).to(device)
     ma.load_state_dict(sa)      # strict のまま。読めたことが構成推定の証拠
     mb.load_state_dict(sb)
     ma.eval()
@@ -192,8 +215,8 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
     wb.eval()
 
     print(f"[Batched] {ckpt_a} vs {ckpt_b}")
-    print(f"  席 0 の構成: {ca}")
-    print(f"  席 1-3 の構成: {cb}")
+    print(f"  席 0 の構成: {ca} ({arch_a.get('arch_kind', 'legacy')})")
+    print(f"  席 1-3 の構成: {cb} ({arch_b.get('arch_kind', 'legacy')})")
     print(f"  特徴量: 席 0 = {fa} / 席 1-3 = {fb}")
     print(f"  slot {slot_offset}..{slot_offset + n_slots - 1} x {per_slot} 半荘 "
           f"= {total_hanchan} / 装置 {device}")
@@ -208,7 +231,9 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
         print(f"  立直 bias {riichi_bias} / 鳴き bias {call_bias}")
 
     slots = [Slot(slot_offset + i, per_slot, seed_base, idx_offset,
-                  seat_features=(fa, fb, fb, fb))
+                  seat_features=(fa, fb, fb, fb),
+                  strict_rules=strict_rules, rotate_seats=rotate_seats,
+                  fa=fa, fb=fb)
              for i in range(n_slots)]
     done_total = 0
     ticks = 0
@@ -219,9 +244,8 @@ def batched_evaluate(ckpt_a, ckpt_b, total_hanchan, n_slots, device,
             act = [s for s in slots if s.active]
             if not act:
                 break
-            # 席 0 が手番の局と、席 1-3 が手番の局に分ける。
-            g0 = [s for s in act if s.player == 0]
-            g1 = [s for s in act if s.player != 0]
+            g0 = [s for s in act if s.player == s.p0_seat]
+            g1 = [s for s in act if s.player != s.p0_seat]
             for grp, w in ((g0, wa), (g1, wb)):
                 if not grp:
                     continue
@@ -294,6 +318,11 @@ def main():
                     help="真の危険度で打牌 logit を引く (上界の測定専用)。0 席だけ")
     ap.add_argument("--gate", default="none",
                     choices=["none", "tenpai", "value", "turn", "turn_hard"])
+    ap.add_argument("--gate-threshold", type=float, default=0.5)
+    ap.add_argument("--strict-rules", action="store_true",
+                    help="流局連荘判定にエンジンの Result.renchan を使う")
+    ap.add_argument("--rotate-seats", action="store_true",
+                    help="起家バイアスを避けるため seed % 4 で被評価席をローテーションする")
     ap.add_argument("--threads", type=int, default=0,
                     help="CPU のスレッド数。0 で既定のまま")
     cli = ap.parse_args()
@@ -311,8 +340,10 @@ def main():
         seed_base=cli.eval_seed, dump_path=cli.dump,
         danger_lambda=cli.danger_lambda, gate=cli.gate,
         riichi_bias=cli.riichi_bias, call_bias=cli.call_bias,
+        gate_threshold=cli.gate_threshold,
         slot_offset=cli.slot_offset, idx_offset=cli.idx_offset,
-        oracle_danger_lambda=cli.oracle_danger_lambda)
+        oracle_danger_lambda=cli.oracle_danger_lambda,
+        strict_rules=cli.strict_rules, rotate_seats=cli.rotate_seats)
     print(f"[Batched] 結果: {res}")
 
 

@@ -34,7 +34,7 @@ from tqdm import tqdm
 
 import actions as A
 from feature_extractor import DECISION_DISCARD, DECISION_RESPONSE, DECISION_RIICHI
-from models import SmartMahjongMultiTaskNet, masked_log_probs
+from models import SmartMahjongMultiTaskNet, build_model_from_config, infer_arch_config, masked_log_probs
 from supervised_trainer import MahjongSupervisedDataset
 
 # state_ctx はチャネル 211..220 のスカラーを並べたもの (state_codec 参照)
@@ -116,9 +116,10 @@ def evaluate(data_dir: str, model_path: str, split: str = "test", limit: int | N
         num_workers=num_workers, pin_memory=True,
     )
 
-    model = SmartMahjongMultiTaskNet(input_channels=256, num_blocks=18).to(device)
     payload = torch.load(model_path, map_location="cpu", weights_only=False)
-    state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
+    state = payload.get("model_state_dict", payload.get("model", payload))
+    arch = infer_arch_config(state)
+    model = build_model_from_config(arch).to(device)
     model.load_state_dict(state)
     model.eval()
 
@@ -139,7 +140,8 @@ def evaluate(data_dir: str, model_path: str, split: str = "test", limit: int | N
             target = batch["target_action"].to(device)
 
             logits, *_ = model(state_2d, cond_vec, seq_hist, rl_mode=True)
-            log_probs, _ = masked_log_probs(logits, legal)
+            masked = logits + (1.0 - legal) * -1e9
+            log_probs = torch.nn.functional.log_softmax(masked.float(), dim=-1)
 
             k = min(3, log_probs.size(-1))
             top = log_probs.topk(k, dim=-1).indices.cpu()
@@ -148,9 +150,13 @@ def evaluate(data_dir: str, model_path: str, split: str = "test", limit: int | N
             pred = top[:, 0]
 
             dtypes = batch["decision_type"].numpy()
-            # チャネル 215 = 残り牌数 / 70、220 = オーラスか (4x9 全面に同じ値)
-            tiles_left = batch["state_2d"][:, 215, 0, 0].numpy()
-            all_last = batch["state_2d"][:, 220, 0, 0].numpy()
+            if batch["state_2d"].shape[1] == 130:
+                tiles_left = batch["cond_vec"][:, 10].numpy()
+                all_last = batch["cond_vec"][:, 11].numpy()
+            else:
+                # チャネル 215 = 残り牌数 / 70、220 = オーラスか (4x9 全面に同じ値)
+                tiles_left = batch["state_2d"][:, 215, 0, 0].numpy()
+                all_last = batch["state_2d"][:, 220, 0, 0].numpy()
 
             for i in range(len(target_cpu)):
                 hit1 = bool(pred[i] == target_cpu[i])
